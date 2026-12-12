@@ -41,6 +41,7 @@ enum Gestures : uint8_t {
 };
 
 enum PacketFlags : uint32_t {
+    kRoomView = 1u << 4,  // bits 8-15 (left) and 16-23 (right) carry compositor-only input
     kRoomSpace = 1u << 0,  // joints and aim are in the room (tracking universe), placed with the Frame's head pose at
                            // capture; the driver uses them as they are (the PC shares the Frame's tracking space)
     // 1u << 1: unused (was "a PC is streaming", for an old Steam Link workaround)

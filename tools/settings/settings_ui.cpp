@@ -124,7 +124,7 @@ std::string read_fast_hands(const std::string& config_dir, const std::string& xr
 }
 
 // Settings the tracker only reads when it starts: changed together, written by Apply (which restarts it).
-bool needs_restart(const std::string& key) { return key == "backend" || key == "umetrack_emm"; }
+bool needs_restart(const std::string& key) { return key == "backend" || key == "umetrack_emm" || key == "suppress_game_input_in_room_view"; }
 
 }  // namespace
 
@@ -314,6 +314,14 @@ struct Page::Impl {
                 rows.push_back(choice("dashboard_hand", "Dashboard hand", "Which hand opens the dashboard",
                                       dh == "both" ? "either" : dh,  // the tracker reads both as either
                                       {{"either", "Either"}, {"left", "Left"}, {"right", "Right"}}));
+                rows.push_back(choice("dashboard_hold_ms", "Dashboard hold", "How long to pinch before the dashboard gesture registers",
+                                      value(File::Tracker, "dashboard_hold_ms", "250"),
+                                      {{"0", "Instant"}, {"250", "250 ms"}, {"500", "500 ms"}, {"1000", "1 s"}}));
+                Row room = toggle("suppress_game_input_in_room_view", "Pause game input in Room View",
+                                  "Keep using your hands in the dashboard. Open each hand to resume game input",
+                                  flag(File::Tracker, "suppress_game_input_in_room_view", false));
+                room.pending = pending.count(room.key) != 0;
+                rows.push_back(room);
                 rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Both hands' open-palm pinch, held a moment",
                                       flag(File::Tracker, "passthrough_pinch", true)));
                 // streaming_hands (driver.txt): Steam Link builds each PC controller once, from what holds that hand
@@ -384,7 +392,7 @@ struct Page::Impl {
     }
 
     void set(const std::string& key, const std::string& v) {
-        if (needs_restart(key)) {  // only umetrack_emm comes here (the models choice is on_choose's)
+        if (needs_restart(key)) {
             std::string now = truthy(tracker.get(key, ""), false) ? "1" : "0";
             if (now == v) pending.erase(key);
             else pending[key] = v;
@@ -411,7 +419,8 @@ struct Page::Impl {
             return;
         }
         static const std::map<std::string, bool> kDefaults = {
-            {"umetrack_emm", false}, {"debug_skeleton", false}, {"dashboard_gesture", true}, {"passthrough_pinch", true}};
+            {"umetrack_emm", false}, {"debug_skeleton", false}, {"dashboard_gesture", true}, {"passthrough_pinch", true},
+            {"suppress_game_input_in_room_view", false}};
         auto it = kDefaults.find(key);
         if (it == kDefaults.end()) return;
         set(key, flag(file_of(key), key, it->second) ? "0" : "1");

@@ -38,6 +38,8 @@
 #include "daemon/media_topology.h"
 #include "output/hand_processor.h"
 #include "output/packet.h"
+#include "output/room_view_gate.h"
+#include "daemon/room_view.h"
 
 using namespace fht;
 using Clock = std::chrono::steady_clock;
@@ -175,6 +177,8 @@ int main(int argc, char** argv) {
 
     Config cfg;
     if (!cfg.load(config_path)) log("no config at %s, using defaults", config_path.c_str());
+    const bool suppress_in_room_view = cfg.get_bool("suppress_game_input_in_room_view", false);
+    RoomViewLog room_view_log(cfg.get_path("steamvr_room_view_log", "~/.local/share/Steam/logs/vrserver.txt"));
     // enabled = 0 disarms tracking (live): no hands are sent, so controllers take over; 1 arms it again.
     bool armed = cfg.get_bool("enabled", true);
     if (!armed) log("disarmed in config (enabled = 0): no hands until enabled = 1");
@@ -361,6 +365,27 @@ int main(int argc, char** argv) {
         bool hand_was[2] = {false, false};
         uint8_t held_seen = 0, pc_ctl_seen = 0;
         bool streaming_seen = false;
+        RoomViewGate game_input;
+        bool room_view = false;
+        auto poll_room_view = [&](bool idle) {
+            bool active = suppress_in_room_view && room_view_log.poll();
+            if (active != room_view) {
+                room_view = active;
+                log("Room View %s", room_view ? "on: hand input to games suspended" : "off: release gestures to resume hand input");
+                if (idle && room_view) {
+                    // Stop using the last hand packet even when a camera mode change temporarily stops all frames.
+                    int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+                    auto release = make_packet({}, {}, seq++, now);
+                    release.flags = wire::kRoomView | (streaming_seen ? uint32_t(wire::kPcStreaming) : 0u);
+                    for (int k = 0; k < 2; ++k) {
+                        if (held_seen & (1 << k)) release.hands[k].flags |= wire::kControllerHeld;
+                        if (pc_ctl_seen & (1 << k)) release.hands[k].flags |= wire::kPcHasController;
+                    }
+                    game_input.filter(release);
+                    out.send(release);
+                }
+            }
+        };
         const bool pause_held = cfg.get_bool("pause_when_controllers_active", true);
         const bool room_space_out = cfg.get_bool("send_room_space", true);
         std::vector<ImagePtr> set;
@@ -379,8 +404,12 @@ int main(int argc, char** argv) {
             }
             {
                 std::unique_lock<std::mutex> lk(box.m);
-                box.cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return box.fresh || g_stop.load(); });
-                if (!box.fresh) continue;
+                box.cv.wait_for(lk, std::chrono::milliseconds(suppress_in_room_view ? 50 : 200), [&] { return box.fresh || g_stop.load(); });
+                if (!box.fresh) {
+                    lk.unlock();
+                    if (!g_stop) poll_room_view(true);
+                    continue;
+                }
                 set.swap(box.set);
                 set_roles = box.roles;
                 box.fresh = false;
@@ -614,6 +643,14 @@ int main(int argc, char** argv) {
                     passthrough_until = ts + 200'000'000;
                     log("passthrough gesture (both hands' open-palm pinches together)");
                 }
+                // A zero-delay dashboard pinch can fire on the same sample as the two-hand chord.
+                // Keep the remaining pinch reserved through a staggered release.
+                if (passthrough.blocks_dashboard() || ts < passthrough_until) {
+                    for (auto& hand : p.hands) {
+                        hand.buttons &= ~wire::kSystem;
+                        hand.gestures &= ~wire::kRecenterHeld;
+                    }
+                }
                 if (ts < passthrough_until) p.hands[1].buttons |= wire::kPassthrough;
             }
             for (int k = 0; k < 2; ++k)
@@ -643,6 +680,11 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < 2; ++k)
                     if (pc_ctl & (1 << k)) p.hands[k].flags |= wire::kPcHasController;
             }
+            poll_room_view(false);
+            // The look-ahead below inherits these flags and the filtered buttons.
+            if (room_view) p.flags |= wire::kRoomView;
+            const uint8_t measured_sides = (o.hands[0].predicted ? 0 : 1) | (o.hands[1].predicted ? 0 : 2);
+            game_input.filter(p, measured_sides);
             out.send(p);
             // Look-ahead (Meta's motion model, umetrack_emm_lookahead): the same packet one camera frame later, built
             // on copies of the hand processors so the real frame's state (pinch, aim pin, dashboard) is untouched.

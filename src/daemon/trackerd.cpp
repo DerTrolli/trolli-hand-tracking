@@ -309,7 +309,7 @@ int main(int argc, char** argv) {
         int hp = cfg.get_int("head_pose_port", wire::kDefaultHeadPort);
         if (hp > 0 && !head_feed.start(static_cast<uint16_t>(hp), herr)) log("head pose feed off: %s", herr.c_str());
     }
-    std::atomic<uint64_t> head_hits{0}, head_misses{0}, head_held{0};
+    std::atomic<uint64_t> head_hits{0}, head_misses{0}, head_held{0}, head_pc_hits{0};
     Pose last_head{};
     Clock::time_point last_head_at{};
     std::mutex proc_cfg_m;          // config edits for the gesture settings (pinch, aim, dashboard) while running
@@ -334,6 +334,13 @@ int main(int argc, char** argv) {
         HandProcessor proc[2] = {HandProcessor(Side::Left), HandProcessor(Side::Right)};
         proc[0].configure(cfg);
         proc[1].configure(cfg);
+        auto smoothing_flags = [](const Config& settings) -> uint32_t {
+            const auto mode = settings.get_string("hand_smoothing", "normal");
+            if (mode == "light") return wire::kLightSmoothing;
+            if (mode == "off") return wire::kNoHandSmoothing;
+            return 0;
+        };
+        auto smoothing = smoothing_flags(cfg);
         // Both hands' open-palm pinches (the dashboard's pinch) together: passthrough. Sent on the right hand's packet for a moment; the Frame's
         // driver presses the hand's passthrough input (mapped to SteamVR's ToggleRoomView).
         TwoHandPinch passthrough(TwoHandPinchSettings::from(cfg));
@@ -370,6 +377,7 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> l(proc_cfg_m);
                 proc[0].configure(proc_cfg);
                 proc[1].configure(proc_cfg);
+                smoothing = smoothing_flags(proc_cfg);
                 passthrough.set_settings(TwoHandPinchSettings::from(proc_cfg));
                 int64_t ho = static_cast<int64_t>(proc_cfg.get_double("head_time_offset_ms", 0) * 1e6);
                 if (ho != head_off_ns) {
@@ -497,9 +505,14 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 2; ++k)
                 if ((in.paused & (1 << k)) && head_feed.controller_pos(k, in.controller[k]))
                     in.controller_valid |= static_cast<uint8_t>(1 << k);
-            if (!in.frames.empty()) {
-                in.head_valid = head_feed.at(in.frames[0].timestamp_ns + head_off_ns, in.head);
-                ++(in.head_valid ? head_hits : head_misses);
+            in.head = {};
+            const auto head_source = in.frames.empty() ? HeadPoseSource::Missing :
+                head_feed.at(in.frames.front().timestamp_ns + head_off_ns, in.head);
+            const bool capture_head_valid = head_source != HeadPoseSource::Missing;
+            in.head_valid = capture_head_valid;
+            ++(capture_head_valid ? head_hits : head_misses);
+            if (head_source == HeadPoseSource::Pc) ++head_pc_hits;
+            {
                 // A missed head pose now and then (a late pose, a timing hiccup) keeps the last one for up to 300 ms
                 // instead of switching to head-relative tracking, which drops and re-finds both hands.
                 auto hnow = Clock::now();
@@ -536,7 +549,7 @@ int main(int argc, char** argv) {
             // Place the hands in the room here, with the head pose at the moment of capture, so no driver has to match
             // a head pose to the hand data later (over Steam Link that matching wobbles on head turns).
             auto to_room = [&](wire::Packet& pk) {
-                if (!(in.head_valid && room_space_out)) return;
+                if (!(capture_head_valid && room_space_out)) return;
                 auto place = [&](wire::Pose& w) {
                     Pose q{{w.px, w.py, w.pz}, {w.qw, w.qx, w.qy, w.qz}};
                     q = in.head * q;
@@ -551,7 +564,7 @@ int main(int argc, char** argv) {
                 pk.flags |= wire::kRoomSpace;
             };
             for (auto& pr : proc) pr.set_room_head(in.head_valid, in.head);
-            if (in.head_valid && ts) {
+            if (capture_head_valid && ts) {
                 bool turning = false;
                 if (timing_prev_ts && ts > timing_prev_ts && ts - timing_prev_ts < 100'000'000) {
                     Quat a = in.head.orientation, b = timing_prev_head.orientation;
@@ -560,15 +573,17 @@ int main(int argc, char** argv) {
                     turning = deg / ((ts - timing_prev_ts) * 1e-9) > 40.0f;  // turning faster than 40 deg/s
                 }
                 Pose hd[kTimingN];
-                bool all = true;
+                // These extra history reads only feed the head-turn diagnostic.
+                // The capture-time pose used for tracking was matched above.
+                bool all = turning && (o.hands[0].tracked || o.hands[1].tracked);
                 for (int i = 0; i < kTimingN && all; ++i)
-                    all = head_feed.at(ts + head_off_ns + (i - kTimingN / 2) * kTimingStep, hd[i]);
+                    all = head_feed.at(ts + head_off_ns + (i - kTimingN / 2) * kTimingStep, hd[i]) != HeadPoseSource::Missing;
                 bool counted = false;
                 for (int k = 0; k < 2; ++k) {
                     bool ok = all && o.hands[k].tracked;
                     for (int i = 0; ok && i < kTimingN; ++i) {
                         Vec3 w = transform(hd[i], o.hands[k].pos(Joint::Wrist));
-                        if (turning && timing_prev_ok[k]) {
+                        if (timing_prev_ok[k]) {
                             Vec3 dv = w - timing_prev[k][i];
                             timing_sum[i] += dot(dv, dv);
                             counted = true;
@@ -580,6 +595,9 @@ int main(int argc, char** argv) {
                 if (counted) ++timing_frames;
                 timing_prev_head = in.head;
                 timing_prev_ts = ts;
+            } else {
+                timing_prev_ts = 0;
+                timing_prev_ok[0] = timing_prev_ok[1] = false;
             }
             if (Clock::now() - last_timing_log > std::chrono::seconds(10)) {
                 last_timing_log = Clock::now();
@@ -619,6 +637,7 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 2; ++k)
                 for (const char* n : proc[k].notes)
                     std::fprintf(stderr, "fht-trackerd: input: %s hand, %s\n", k ? "right" : "left", n);
+            p.flags |= smoothing;
             to_room(p);
             {  // pass on which hands hold a controller (the Frame's driver sees the controllers; the PC can't)
                 uint8_t held = head_feed.controller_held() & 3;
@@ -1100,9 +1119,10 @@ int main(int argc, char** argv) {
             }
             {
                 uint64_t hits = head_hits.exchange(0), misses = head_misses.exchange(0), got = head_feed.take_count(),
-                         held = head_held.exchange(0);
-                std::string clk = got ? " (" + head_feed.clock_note() + ")" : "";
-                if (held) clk += "; " + std::to_string(held) + " frames used the last pose";
+                         held = head_held.exchange(0), pc = head_pc_hits.exchange(0);
+                std::string clk;
+                if (pc) clk = "; " + std::to_string(pc) + " matches from PC (" + head_feed.clock_note() + ")";
+                if (held) clk += "; " + std::to_string(held) + " frames used the last pose internally";
                 log("head poses from SteamVR: %.0f/s%s; %s", got / secs, clk.c_str(),
                     got == 0 ? "none arriving (is the updated fht driver loaded? restart SteamVR): tracking relative to the headset" :
                     hits + misses == 0 ? "no frames" :

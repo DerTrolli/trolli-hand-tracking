@@ -268,6 +268,9 @@ struct Page::Impl {
                 if (fh.rfind("mode ", 0) == 0) f.note = "XRService's settings have camera " + fh + " (set by hand)";
                 if (fh == "45") f.note = "XRService's settings have 45 Hz from an older version (no controllers): pick one";
                 rows.push_back(f);
+                rows.push_back(choice("hand_smoothing", "Hand smoothing", "Light follows fast motion closely and steadies resting hands",
+                                      word(File::Tracker, "hand_smoothing", "normal"),
+                                      {{"normal", "Normal"}, {"light", "Light"}, {"off", "Off"}}));
             } else if (card.id == "hands") {
                 std::string hm = value(File::Driver, "hand_model", "ghost");
                 Row look = choice("hand_model", "Hand model", "Shown while no game draws its own hands", lower(hm),
@@ -302,6 +305,9 @@ struct Page::Impl {
                 if (std::none_of(s.options.begin(), s.options.end(), [](const Opt& o) { return o.on; }))
                     s.note = "driver.txt has hand_color = " + value(File::Driver, "hand_color", "");
                 rows.push_back(s);
+                rows.push_back(choice("lost_hand_hold_ms", "Lost hand hold", "Keep the last pose still while releasing all controls",
+                                      value(File::Driver, "lost_hand_hold_ms", "0"),
+                                      {{"0", "Off"}, {"500", "0.5 s"}, {"1000", "1 s"}, {"2000", "2 s"}, {"3000", "3 s"}}));
                 rows.push_back(choice("hand_model_when", "When it shows", "Auto: in the dashboard, and when no game runs",
                                       word(File::Driver, "hand_model_when", "auto"),
                                       {{"auto", "Auto"}, {"dashboard", "Dashboard"}, {"always", "Always"}}));
@@ -377,7 +383,7 @@ struct Page::Impl {
 
     File file_of(const std::string& key) const {
         static const char* const kDriver[] = {"hand_model", "hand_color", "hand_model_when", "debug_skeleton",
-                                              "streaming_hands"};
+                                              "streaming_hands", "lost_hand_hold_ms"};
         for (const char* k : kDriver)
             if (key == k) return File::Driver;
         return File::Tracker;

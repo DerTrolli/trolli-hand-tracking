@@ -92,6 +92,7 @@ struct Mailbox {
     std::condition_variable cv;
     std::vector<ImagePtr> set;
     std::vector<std::string> roles;  // rig index -> camera name, as of this set
+    std::vector<std::pair<int, int>> dimensions;  // observed before the backend starts
     bool fresh = false;
     uint64_t replaced = 0;  // sets dropped because tracking was still busy
     std::string last_levels;  // per-camera mean brightness of the last tracked set (for the stats line)
@@ -382,6 +383,7 @@ int main(int argc, char** argv) {
         const bool room_space_out = cfg.get_bool("send_room_space", true);
         std::vector<ImagePtr> set;
         std::vector<std::string> set_roles;
+        std::vector<std::pair<int, int>> set_dimensions;
         while (!g_stop) {
             if (proc_cfg_changed.exchange(false)) {
                 std::lock_guard<std::mutex> l(proc_cfg_m);
@@ -399,7 +401,10 @@ int main(int argc, char** argv) {
                 box.cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return box.fresh || g_stop.load(); });
                 if (!box.fresh) continue;
                 set.swap(box.set);
-                if (!backend_ready) set_roles.swap(box.roles);
+                if (!backend_ready) {
+                    set_roles.swap(box.roles);
+                    set_dimensions.swap(box.dimensions);
+                }
                 box.fresh = false;
             }
             if (!backend_ready) {
@@ -416,17 +421,18 @@ int main(int argc, char** argv) {
                     }
                     r.cameras.push_back(c);
                 }
-                for (auto& img : set)
-                    if (img->camera < static_cast<int>(r.cameras.size())) {
-                        CameraCalibration& c = r.cameras[img->camera];
-                        if (c.calibrated && (c.width != img->width || c.height != img->height)) {
-                            log("%s: calibration is for %dx%d but frames are %dx%d; not using it", c.name.c_str(),
-                                c.width, c.height, img->width, img->height);
-                            c.calibrated = false;
-                        }
-                        c.width = img->width;
-                        c.height = img->height;
+                for (size_t i = 0; i < std::min(set_dimensions.size(), r.cameras.size()); ++i) {
+                    auto [width, height] = set_dimensions[i];
+                    if (!width || !height) continue;
+                    auto& c = r.cameras[i];
+                    if (c.calibrated && (c.width != width || c.height != height)) {
+                        log("%s: calibration is for %dx%d but frames are %dx%d; not using it", c.name.c_str(),
+                            c.width, c.height, width, height);
+                        c.calibrated = false;
                     }
+                    c.width = width;
+                    c.height = height;
+                }
                 // Factory dimensions let calibrated cameras join later. Wait briefly only for unknown dimensions.
                 bool unknown_size = false;
                 for (const auto& c : r.cameras) unknown_size |= c.width <= 0 || c.height <= 0;
@@ -825,6 +831,7 @@ int main(int argc, char** argv) {
     int fast_cap = cfg.get_int("fast_hands_max_rate", 0);
     int64_t last_emit_ts = 0;
     uint64_t capped = 0;
+    std::vector<std::pair<int, int>> dimensions;
     auto reset_camera_timing = [&] {
         classifier.reset();
         builder.reset_pending();
@@ -866,7 +873,10 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(box.m);
             if (box.fresh) ++box.replaced;
             box.set.swap(imgs);
-            if (!backend_ready) box.roles = roles;
+            if (!backend_ready) {
+                box.roles = roles;
+                box.dimensions = dimensions;
+            }
             box.fresh = true;
         }
         box.cv.notify_one();
@@ -897,6 +907,11 @@ int main(int argc, char** argv) {
             }
             int cam = it->second;
             if (cam < 0) return;
+            // Learn sizes from every camera, even when scene frames arrive in different sets.
+            if (!backend_ready) {
+                if (dimensions.size() < roles.size()) dimensions.resize(roles.size());
+                dimensions[cam] = {t.width, t.height};
+            }
             FrameKind k;
             {  // brightness sample (16x16 grid): sorts the frame into scene / dark the moment it arrives
                 uint32_t sum = 0;
@@ -993,6 +1008,7 @@ int main(int argc, char** argv) {
             camera_generation = generation;
             reset_camera_timing();
             node_camera.clear();  // routing may have changed, including when one live connection replaces another
+            dimensions.clear();
             first_frame = {};
         }
 

@@ -34,7 +34,9 @@ struct HandState {
     int64_t timestamp_ns = 0;  // camera exposure time, CLOCK_MONOTONIC
     int gesture = 0;           // a microgesture that happened this frame (Meta's MicrogestureType 1-9), 0 = none
     bool gesture_model = false;  // Meta's microgesture model is running for this hand (gesture can be PinchStart)
+    bool pose_only = false;  // a marginal measurement may move the skeleton, never actuate a control
     std::array<JointPose, kJointCount> joints{};  // in the HMD (head) frame unless stated otherwise
+    bool predicted = false;  // a bridged or deliberately skipped frame, not a new observation
 
     const Vec3& pos(Joint j) const { return joints[static_cast<int>(j)].pose.position; }
     const Quat& rot(Joint j) const { return joints[static_cast<int>(j)].pose.orientation; }

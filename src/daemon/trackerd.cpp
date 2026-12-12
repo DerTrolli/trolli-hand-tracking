@@ -21,6 +21,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "backends/backend.h"
@@ -484,7 +485,8 @@ int main(int argc, char** argv) {
                 f.height = img->height;
                 f.stride = img->width;
                 f.data = img->pixels.data();
-                in.frames.push_back(f);
+                f.storage = std::move(img);  // keep the pooled buffer alive for asynchronous detector jobs
+                in.frames.push_back(std::move(f));
             }
             // A hand holding a controller isn't tracked or searched for (pause_when_controllers_active): saves the
             // tracking runs, and no half-tracked hand shows up around the controller.
@@ -603,9 +605,10 @@ int main(int argc, char** argv) {
             }
             proc[0].block_dashboard(passthrough.engaged());  // decided on the last frame: within the 150 ms window,
             proc[1].block_dashboard(passthrough.engaged());  // well before the dashboard's 250 ms hold
-            wire::Packet p = make_packet(proc[0].process(o.hands[0], head), proc[1].process(o.hands[1], head), seq++, ts);
+            const HandFrame measured[2] = {proc[0].process(o.hands[0], head), proc[1].process(o.hands[1], head)};
+            wire::Packet p = make_packet(measured[0], measured[1], seq++, ts);
             {
-                auto pinching = [&](int k) { return p.hands[k].tracked && proc[k].palm_pinch(); };
+                auto pinching = [&](int k) { return p.hands[k].tracked && !o.hands[k].pose_only && !o.hands[k].predicted && proc[k].palm_pinch(); };
                 auto wrist = [&](int k) {
                     const wire::Pose& w = p.hands[k].joints[1].pose;  // head space here (before to_room)
                     return Vec3{w.px, w.py, w.pz};
@@ -644,16 +647,16 @@ int main(int argc, char** argv) {
                     if (pc_ctl & (1 << k)) p.hands[k].flags |= wire::kPcHasController;
             }
             out.send(p);
-            // Look-ahead (Meta's motion model, umetrack_emm_lookahead): the same packet one camera frame later, built
-            // on copies of the hand processors so the real frame's state (pinch, aim pin, dashboard) is untouched.
-            // Buttons and gestures stay the real frame's.
+            // A look-ahead only previews the pose and pointer. Buttons and gestures stay the measured frame's.
             if (o.has_ahead[0] || o.has_ahead[1]) {
-                HandProcessor a0 = proc[0], a1 = proc[1];
                 int64_t ats = 0;
-                for (int k = 0; k < 2; ++k)
-                    if (o.has_ahead[k]) ats = std::max(ats, o.ahead[k].timestamp_ns);
-                wire::Packet pa = make_packet(a0.process(o.has_ahead[0] ? o.ahead[0] : o.hands[0], head),
-                                              a1.process(o.has_ahead[1] ? o.ahead[1] : o.hands[1], head), p.sequence, ats);
+                HandFrame projected[2];
+                for (int k = 0; k < 2; ++k) {
+                    if (!o.has_ahead[k] || !p.hands[k].tracked) continue;
+                    ats = std::max(ats, o.ahead[k].timestamp_ns);
+                    projected[k] = proc[k].look_ahead(o.ahead[k], head, measured[k].aim);
+                }
+                wire::Packet pa = make_packet(projected[0], projected[1], p.sequence, ats);
                 to_room(pa);
                 for (int k = 0; k < 2; ++k) {
                     wire::Hand& h = pa.hands[k];
@@ -666,7 +669,7 @@ int main(int argc, char** argv) {
                     std::copy(std::begin(r.pinch), std::end(r.pinch), std::begin(h.pinch));
                 }
                 pa.flags = p.flags | wire::kAhead;
-                out.send(pa);
+                if (ats) out.send(pa);
             }
             ++processed;
             {

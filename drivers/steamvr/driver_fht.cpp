@@ -1949,6 +1949,22 @@ private:
             // Anything but "classic" means Meta's filter: "meta" used to fall through to classic (a jittery laser).
             hands_[s]->set_pointer_filter(cfg_.get_string("aim_filter", "meta_pointer") != "classic",
                                           meta_hand_filter_preset("pointer"));
+            hands_[s]->set_interpolation(static_cast<float>(cfg_.get_double("interp_delay_ms", 0)),
+                                         static_cast<float>(cfg_.get_double("interp_extrapolate_ms", 20)),
+                                         interp_velocity_setting(),
+                                         static_cast<float>(cfg_.get_double("interp_predict_ms", 0)),
+                                         cfg_.get_bool("interp_lookahead", true),
+                                         interp_auto_setting("interp_angular_velocity", -1.0f, 0.0f),
+                                         interp_window_setting());
+            hands_[s]->set_velocity_brake(interp_auto_setting("interp_velocity_brake", 0.0f, 2.0f));
+            hands_[s]->set_velocity_adapt(static_cast<float>(cfg_.get_double("interp_velocity_adapt_calm_mps", 0.05)),
+                                          static_cast<float>(cfg_.get_double("interp_velocity_adapt_react_mps", 0.40)));
+            hands_[s]->set_max_speed(static_cast<float>(cfg_.get_double("max_hand_speed_mps", mp.max_speed[0])));
+            // The hand model (fht_handview, on the Frame) is fed the same way as the debug skeleton view.
+            hands_[s]->set_debug_view(cfg_.get_bool("debug_skeleton", false) || hand_model_wanted());
+            hands_[s]->set_lookahead_blend(static_cast<float>(cfg_.get_double("interp_lookahead_ease_ms", 30)),
+                                           static_cast<float>(cfg_.get_double("interp_lookahead_still_mps", 0.05)),
+                                           static_cast<float>(cfg_.get_double("interp_lookahead_full_mps", 0.20)));
             hands_[s]->set_ui_cursor_smoothing(cfg_.get_bool("ui_cursor_smoothing", false));
             hands_[s]->set_lost_hand_hold(cfg_.get_int("lost_hand_hold_ms", 0));
             hands_[s]->set_swipe_accel(static_cast<float>(cfg_.get_double("swipe_accel_s", 0)),

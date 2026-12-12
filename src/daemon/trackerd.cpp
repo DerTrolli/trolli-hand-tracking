@@ -7,6 +7,7 @@
 // Config: ~/.config/frame-hand-tracking/handtracking.conf (reloaded live; backend changes need a restart).
 #include <signal.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <chrono>
@@ -258,6 +259,12 @@ int main(int argc, char** argv) {
     bool clock_logged = false;
     std::map<int, int> node_camera;   // video node -> rig index (-1 = ignore: duplicate or not a tracking camera)
     std::vector<std::string> roles;   // rig index -> role / sensor name
+    auto camera_index = [&](const std::string& name) {
+        auto known = std::find(roles.begin(), roles.end(), name);
+        if (known != roles.end()) return static_cast<int>(known - roles.begin());
+        roles.push_back(name);
+        return static_cast<int>(roles.size()) - 1;
+    };
     bool media_ok = true;
     auto refresh_mapping = [&]() {
         const bool first_mapping = roles.empty();
@@ -278,14 +285,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             taken.insert(name);
-            int idx = -1;
-            for (size_t i = 0; i < roles.size(); ++i)
-                if (roles[i] == name) idx = static_cast<int>(i);
-            if (idx < 0) {
-                roles.push_back(name);
-                idx = static_cast<int>(roles.size()) - 1;
-            }
-            node_camera[node] = idx;
+            node_camera[node] = camera_index(name);
         }
         // Newly discovered cameras append to the rig. Never renumber an index already in use.
         if (!first_mapping) return;
@@ -889,9 +889,8 @@ int main(int argc, char** argv) {
                 if (it == node_camera.end()) {
                     int idx = -1;  // no sensor behind this node
                     if (!media_ok) {  // no media graph: every node is its own camera
-                        roles.push_back("video" + std::to_string(t.node));
-                        idx = static_cast<int>(roles.size()) - 1;
-                        log("camera %s", roles.back().c_str());
+                        idx = camera_index("video" + std::to_string(t.node));
+                        log("camera %s", roles[idx].c_str());
                     }
                     it = node_camera.emplace(t.node, idx).first;
                 }
@@ -993,6 +992,7 @@ int main(int argc, char** argv) {
         if (auto generation = source.connection_generation(); generation != camera_generation) {
             camera_generation = generation;
             reset_camera_timing();
+            node_camera.clear();  // routing may have changed, including when one live connection replaces another
             first_frame = {};
         }
 
@@ -1000,10 +1000,6 @@ int main(int argc, char** argv) {
             was_connected = source.connected();
             log(was_connected ? "XRService connected" : "XRService disconnected; waiting");
             clock_logged = false;
-            if (was_connected) {
-                node_camera.clear();  // routing may have changed (SteamVR restart, new hardware)
-                first_frame = {};  // set by the first frame after (re)connecting
-            }
         }
         auto now = Clock::now();
         if (now - last_reload > std::chrono::seconds(1)) {

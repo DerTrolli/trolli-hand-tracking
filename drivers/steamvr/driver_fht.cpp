@@ -289,6 +289,7 @@ public:
                                   vr::VRScalarUnits_NormalizedOneSided);
         in->CreateBooleanComponent(c, "/input/grip/click", &grip_click_);
         in->CreateBooleanComponent(c, "/input/system/click", &system_click_);
+        in->CreateBooleanComponent(c, "/input/recenter/click", &recenter_click_);
         in->CreateBooleanComponent(c, "/input/passthrough/click", &passthrough_click_);
         // Meta's microgestures: thumb tap (also sent as the index pinch by default); swipes = thumbstick flicks.
         // The stick's click and touch are pointing (index out, others curled), as Steam Link's index_point.

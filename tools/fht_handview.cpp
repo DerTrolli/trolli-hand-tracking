@@ -1097,6 +1097,9 @@ struct Settings {
     float ghost_body = 0.10f, ghost_edge = 0.85f;  // hand_ghost_body, hand_ghost_edge: how see-through
     float color[3] = {}, edge[3] = {1, 1, 1};
     bool edge_set = false;
+    int fade_ms = 150;           // hand_model_fade_ms: a hand fades in and out over this (0 = it pops, as before)
+    float hold_opacity = 0.35f;  // hand_model_hold_opacity: a held lost hand dims to this by the hold's end (1 = no dimming)
+    int hold_ms = 0;             // lost_hand_hold_ms: how long the driver holds a lost hand (what the dimming spans)
 };
 
 struct Overrides {  // what the command line gave
@@ -1121,6 +1124,9 @@ Settings resolve(Config& cfg, const Overrides& o) {
     }
     st.when = o.when.empty() ? cfg.get_string("hand_model_when", "auto") : o.when;
     st.fit = cfg.get_string("hand_model_fit", "auto");
+    st.fade_ms = std::clamp(cfg.get_int("hand_model_fade_ms", 150), 0, 1000);
+    st.hold_opacity = std::clamp(static_cast<float>(cfg.get_double("hand_model_hold_opacity", 0.35)), 0.0f, 1.0f);
+    st.hold_ms = std::clamp(cfg.get_int("lost_hand_hold_ms", 0), 0, 3000);
     st.palm_mm = std::clamp(static_cast<float>(cfg.get_double("hand_model_palm_mm", 8)), 0.0f, 25.0f);
     st.finger_width = std::clamp(static_cast<float>(cfg.get_double("hand_model_finger_width", 100)), 70.0f, 150.0f) / 100;
     st.ghost_body = std::clamp(static_cast<float>(cfg.get_double("hand_ghost_body", 0.10)), 0.0f, 1.0f);
@@ -1282,6 +1288,16 @@ int main(int argc, char** argv) {
     Vec3 drawn_eyes[2][2] = {};
     Clock::time_point got[2] = {};
     bool shown[2] = {false, false}, have_drawn[2] = {false, false};
+    // Fading (hand_model_fade_ms): each overlay's opacity, what SteamVR was last given, and when a held hand's hold began.
+    float alpha[2] = {0, 0}, alpha_set[2] = {-1, -1};
+    bool was_held[2] = {false, false};
+    Clock::time_point held_since[2] = {};
+    auto prev_frame = Clock::now();
+    auto set_alpha = [&](int s, float a) {
+        if (std::fabs(a - alpha_set[s]) < 0.004f) return;
+        vr::VROverlay()->SetOverlayAlpha(ov[s], a);
+        alpha_set[s] = a;
+    };
     int slot_i[2][kSizes] = {}, size_i[2] = {kSizes - 1, kSizes - 1};
     long packets = 0, frames = 0, draws = 0, live_frames = 0;
     double draw_ms = 0, size_sum = 0, gpu_ms = 0;
@@ -1354,6 +1370,8 @@ int main(int argc, char** argv) {
         allowed = allowed && (want_hand || want_skel);
 
         const auto draw_at = Clock::now();
+        const float dt_ms = std::min(100.0f, std::chrono::duration<float, std::milli>(draw_at - prev_frame).count());
+        prev_frame = draw_at;
         const bool recent[2] = {allowed && last[0].valid && draw_at - got[0] < std::chrono::milliseconds(300),
                                 allowed && last[1].valid && draw_at - got[1] < std::chrono::milliseconds(300)};
         vr::TrackedDevicePose_t hmd{};
@@ -1387,9 +1405,37 @@ int main(int argc, char** argv) {
 
         for (int s = 0; s < 2; ++s) {
             if (!recent[s] || !hmd.bPoseIsValid) {
+                have_drawn[s] = was_held[s] = false;
+                // Gone: the last picture fades out where it was (hand_model_fade_ms), then the overlay is hidden.
+                if (shown[s] && st.fade_ms > 0) {
+                    alpha[s] -= dt_ms / st.fade_ms;
+                    if (alpha[s] > 0) {
+                        set_alpha(s, alpha[s]);
+                        continue;
+                    }
+                }
                 if (shown[s]) vr::VROverlay()->HideOverlay(ov[s]);
-                shown[s] = have_drawn[s] = false;
+                shown[s] = false;
+                alpha[s] = 0;
                 continue;
+            }
+            // Opacity: fades in when the hand appears (or comes back from a hold); a hand the driver is holding
+            // (lost_hand_hold_ms) dims towards hand_model_hold_opacity over the hold, so it reads as not tracked.
+            {
+                const bool held = last[s].held != 0;
+                if (held && !was_held[s]) held_since[s] = draw_at;
+                was_held[s] = held;
+                float target = 1;
+                if (held && st.hold_opacity < 1) {
+                    const float span = st.hold_ms > 0 ? float(st.hold_ms) : 1000.0f;
+                    const float k = std::clamp(std::chrono::duration<float, std::milli>(draw_at - held_since[s]).count() / span,
+                                               0.0f, 1.0f);
+                    target = 1 - (1 - st.hold_opacity) * k;
+                }
+                if (!shown[s]) alpha[s] = 0;
+                if (st.fade_ms <= 0 || alpha[s] >= target) alpha[s] = target;  // dimming keeps the hold's own pace
+                else alpha[s] = std::min(target, alpha[s] + dt_ms / st.fade_ms);
+                if (shown[s]) set_alpha(s, alpha[s]);
             }
             ++live_frames;
             // Nothing moved enough to see (the hand under 0.7 mm, the eyes under 3 mm, which shifts what's drawn by
@@ -1502,7 +1548,10 @@ int main(int argc, char** argv) {
             vr::HmdMatrix34_t m = to_hmd(q);
             vr::VROverlay()->SetOverlayTransformAbsolute(ov[s], vr::TrackingUniverseRawAndUncalibrated, &m);
             vr::VROverlay()->SetOverlayTexture(ov[s], &tex);
-            if (!shown[s]) vr::VROverlay()->ShowOverlay(ov[s]);
+            if (!shown[s]) {
+                set_alpha(s, alpha[s]);
+                vr::VROverlay()->ShowOverlay(ov[s]);
+            }
             shown[s] = true;
         }
         ++frames;

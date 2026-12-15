@@ -652,6 +652,7 @@ public:
                 p.poseTimeOffset = 0;
                 if (debug_view_ && debug_ok_ && debug_was_valid_ && steady_ns(t) - debug_packet_.steady_ns >= 80'000'000) {
                     debug_packet_.steady_ns = steady_ns(t);
+                    debug_packet_.held = 1;  // fht_handview dims a held hand (hand_model_hold_opacity)
                     debug_tx_.send(&debug_packet_, sizeof(debug_packet_));
                 }
             } else {
@@ -799,6 +800,7 @@ public:
         auto& pk = debug_packet_;
         pk.side = side_ == Side::Left ? 0 : 1;
         pk.valid = valid ? 1 : 0;
+        pk.held = 0;
         pk.steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now().time_since_epoch()).count();
         if (valid) {
@@ -2097,6 +2099,8 @@ private:
         cfg_.get_double("hand_model_finger_width", 100);
         cfg_.get_double("hand_ghost_body", 0.10);
         cfg_.get_double("hand_ghost_edge", 0.85);
+        cfg_.get_int("hand_model_fade_ms", 150);
+        cfg_.get_double("hand_model_hold_opacity", 0.35);
         return on_frame_ && m != "off";
     }
 

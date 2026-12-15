@@ -195,7 +195,7 @@ public:
         existence_min_ = static_cast<float>(cfg.get_double("umetrack_existence_min", 0.5));  // Meta's gate
         search_interval_ms_ = cfg.get_double("umetrack_search_interval_ms", 1000);
         reacquire_ms_ = std::clamp(cfg.get_double("umetrack_reacquire_ms", 125), 50.0, 1000.0);
-        independent_recovery_ = cfg.get_bool("umetrack_independent_recovery", false);
+        independent_recovery_ = cfg.get_bool("umetrack_independent_recovery", true);
         wide_recovery_ = cfg.get_bool("umetrack_wide_recovery", false);
         // Right after a hand is found the other one is usually coming up too: search faster for a few seconds.
         after_find_s_ = cfg.get_double("umetrack_search_after_find_s", 3);
@@ -2375,7 +2375,7 @@ private:
     double search_interval_ms_ = 250;
     double reacquire_ms_ = 125;
     int priority_side_ = -1;
-    bool independent_recovery_ = false;
+    bool independent_recovery_ = true;
     bool wide_recovery_ = false;
     struct RecoveryCrop {
         std::array<Vec3, kMpJoints> mp{};

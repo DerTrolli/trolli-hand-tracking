@@ -631,7 +631,7 @@ int main(int argc, char** argv) {
                 for (double& v : timing_sum) v = 0;
             }
             proc[0].block_dashboard(passthrough.engaged());  // decided on the last frame: within the 150 ms window,
-            proc[1].block_dashboard(passthrough.engaged());  // well before the dashboard's 250 ms hold
+            proc[1].block_dashboard(passthrough.engaged());  // before a held dashboard pinch is let go (palm_pinch_recenter)
             wire::Packet p = make_packet(proc[0].process(o.hands[0], head), proc[1].process(o.hands[1], head), seq++, ts);
             {
                 auto pinching = [&](int k) { return p.hands[k].tracked && proc[k].palm_pinch(); };

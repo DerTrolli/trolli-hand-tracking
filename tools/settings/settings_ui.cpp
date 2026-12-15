@@ -314,9 +314,6 @@ struct Page::Impl {
                 rows.push_back(choice("dashboard_hand", "Dashboard hand", "Which hand opens the dashboard",
                                       dh == "both" ? "either" : dh,  // the tracker reads both as either
                                       {{"either", "Either"}, {"left", "Left"}, {"right", "Right"}}));
-                rows.push_back(choice("dashboard_hold_ms", "Dashboard hold", "How long to pinch before the dashboard gesture registers",
-                                      value(File::Tracker, "dashboard_hold_ms", "250"),
-                                      {{"0", "Instant"}, {"250", "250 ms"}, {"500", "500 ms"}, {"1000", "1 s"}}));
                 Row room = toggle("suppress_game_input_in_room_view", "Pause game input in Room View",
                                   "Keep using your hands in the dashboard. Open each hand to resume game input",
                                   flag(File::Tracker, "suppress_game_input_in_room_view", false));

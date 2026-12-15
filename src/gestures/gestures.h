@@ -123,7 +123,7 @@ struct DashboardSettings {
     int hand = 2;                 // 0 = left, 1 = right, 2 = either
     float palm_angle_deg = 35;
     float min_openness = 0.7f;
-    int hold_ms = 250;
+    int hold_ms = 0;  // instant: a quick palm pinch counts
     static DashboardSettings from(const Config& c);
 };
 

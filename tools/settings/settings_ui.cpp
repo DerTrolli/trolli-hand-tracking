@@ -316,7 +316,7 @@ struct Page::Impl {
                                       {{"either", "Either"}, {"left", "Left"}, {"right", "Right"}}));
                 Row room = toggle("suppress_game_input_in_room_view", "Pause game input in Room View",
                                   "Keep using your hands in the dashboard. Open each hand to resume game input",
-                                  flag(File::Tracker, "suppress_game_input_in_room_view", false));
+                                  flag(File::Tracker, "suppress_game_input_in_room_view", true));
                 room.pending = pending.count(room.key) != 0;
                 rows.push_back(room);
                 rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Both hands' open-palm pinch, held a moment",
@@ -417,7 +417,7 @@ struct Page::Impl {
         }
         static const std::map<std::string, bool> kDefaults = {
             {"umetrack_emm", false}, {"debug_skeleton", false}, {"dashboard_gesture", true}, {"passthrough_pinch", true},
-            {"suppress_game_input_in_room_view", false}};
+            {"suppress_game_input_in_room_view", true}};
         auto it = kDefaults.find(key);
         if (it == kDefaults.end()) return;
         set(key, flag(file_of(key), key, it->second) ? "0" : "1");

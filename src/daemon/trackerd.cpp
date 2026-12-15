@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
 
     Config cfg;
     if (!cfg.load(config_path)) log("no config at %s, using defaults", config_path.c_str());
-    const bool suppress_in_room_view = cfg.get_bool("suppress_game_input_in_room_view", false);
+    const bool suppress_in_room_view = cfg.get_bool("suppress_game_input_in_room_view", true);
     RoomViewLog room_view_log(cfg.get_path("steamvr_room_view_log", "~/.local/share/Steam/logs/vrserver.txt"));
     // enabled = 0 disarms tracking (live): no hands are sent, so controllers take over; 1 arms it again.
     bool armed = cfg.get_bool("enabled", true);

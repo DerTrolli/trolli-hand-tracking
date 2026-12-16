@@ -53,8 +53,6 @@ enum PacketFlags : uint32_t {
                              // Frame's driver then keeps its hands out of a hand role until the PC has that side's
                              // controller (kPcHasController): Steam Link builds each PC controller once, from whatever
                              // holds the role on the Frame when it first looks, and refuses our hands.
-    kLightSmoothing = 1u << 5,  // follow fast wrist and finger motion more closely
-    kNoHandSmoothing = 1u << 6,  // bypass pose smoothing only, leave the pointer independent
     kAhead = 1u << 2,  // a look-ahead: the hands one camera frame after the packet with the same sequence, predicted
                        // by Meta's motion model (timestamp = that later moment). Sent right after the real packet;
                        // drivers blend towards it instead of waiting a frame (interp_lookahead).

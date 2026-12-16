@@ -268,9 +268,6 @@ struct Page::Impl {
                 if (fh.rfind("mode ", 0) == 0) f.note = "XRService's settings have camera " + fh + " (set by hand)";
                 if (fh == "45") f.note = "XRService's settings have 45 Hz from an older version (no controllers): pick one";
                 rows.push_back(f);
-                rows.push_back(choice("hand_smoothing", "Hand smoothing", "Light follows fast motion closely and steadies resting hands",
-                                      word(File::Tracker, "hand_smoothing", "normal"),
-                                      {{"normal", "Normal"}, {"light", "Light"}, {"off", "Off"}}));
             } else if (card.id == "hands") {
                 std::string hm = value(File::Driver, "hand_model", "ghost");
                 Row look = choice("hand_model", "Hand model", "Shown while no game draws its own hands", lower(hm),

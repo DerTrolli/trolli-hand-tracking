@@ -17,16 +17,15 @@ void HeadHistory::add(int64_t t, const Pose& p) {
     while (!h_.empty() && t - h_.front().t > 1'000'000'000) h_.pop_front();
 }
 
-bool HeadHistory::at(int64_t t, Pose& out, int64_t max_gap, int64_t max_edge) const {
+bool HeadHistory::at(int64_t t, Pose& out, int64_t max_gap) const {
     if (h_.empty()) return false;
-    if (max_edge < 0) max_edge = max_gap;
     if (t >= h_.back().t) {
-        if (t - h_.back().t > max_edge) return false;
+        if (t - h_.back().t > max_gap) return false;
         out = h_.back().p;
         return true;
     }
     if (t <= h_.front().t) {
-        if (h_.front().t - t > max_edge) return false;
+        if (h_.front().t - t > max_gap) return false;
         out = h_.front().p;
         return true;
     }
@@ -34,10 +33,6 @@ bool HeadHistory::at(int64_t t, Pose& out, int64_t max_gap, int64_t max_edge) co
         const Entry& a = h_[i - 1];
         const Entry& b = h_[i];
         if (t < a.t) continue;
-        if (t == a.t) {
-            out = a.p;
-            return true;
-        }
         if (b.t - a.t > 2 * max_gap) return false;
         float f = b.t > a.t ? static_cast<float>(double(t - a.t) / double(b.t - a.t)) : 1.0f;
         Quat qa = a.p.orientation, qb = b.p.orientation;
@@ -49,14 +44,6 @@ bool HeadHistory::at(int64_t t, Pose& out, int64_t max_gap, int64_t max_edge) co
         return true;
     }
     return false;
-}
-
-HeadPoseSource match_capture_head(const HeadHistory& local, const HeadHistory& pc, int64_t t, Pose& out) {
-    // Interpolate across brief gaps. At the edges accept at most one 120 Hz sample of uncertainty.
-    constexpr int64_t kHalfGap = 25'000'000, kEdge = 8'000'000;
-    if (local.at(t, out, kHalfGap, kEdge)) return HeadPoseSource::Frame;
-    if (pc.at(t, out, kHalfGap, kEdge)) return HeadPoseSource::Pc;
-    return HeadPoseSource::Missing;
 }
 
 int64_t ClockMap::map(int64_t remote, int64_t local) {
@@ -132,13 +119,13 @@ bool HeadFeed::start(uint16_t port, std::string& error) {
 
 void HeadFeed::stop() {
     if (!run_.exchange(false)) return;
-    if (th_.joinable()) th_.join();
     sock_.close();
+    if (th_.joinable()) th_.join();
 }
 
-HeadPoseSource HeadFeed::at(int64_t t, Pose& out) const {
+bool HeadFeed::at(int64_t t, Pose& out) const {
     std::lock_guard<std::mutex> l(m_);
-    return match_capture_head(local_hist_, pc_hist_, t, out);
+    return hist_.at(t, out);
 }
 
 uint32_t HeadFeed::pc_address(int64_t max_age_ns) const {
@@ -202,6 +189,7 @@ bool HeadFeed::switch_pc(uint32_t current, bool current_fresh, uint32_t candidat
 
 void HeadFeed::loop() {
     char buf[256];
+    int64_t local_last = 0;  // last pose from SteamVR on this Frame
     while (run_) {
         uint32_t from = 0;
         int n = sock_.recv(buf, sizeof(buf), 100, &from);
@@ -238,30 +226,29 @@ void HeadFeed::loop() {
         Pose p{{h.pose.px, h.pose.py, h.pose.pz}, {h.pose.qw, h.pose.qx, h.pose.qy, h.pose.qz}};
         int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now().time_since_epoch()).count();
-        // Buffer both SteamVR feeds so lookup can fall back without waiting for a sender timeout.
+        // Over Steam Link both the Frame's own SteamVR and the PC's send head poses. Prefer the Frame's (same
+        // clock, no network); use the PC's only while the Frame's aren't arriving.
         if (last_any_ != 0 && now - last_any_ > 1'000'000'000) ++resumes_;
         last_any_ = now;
         bool local = (from >> 24) == 127;
         if (local) {
+            local_last = now;
             held_ = h.controller_held;
             held_at_ = now;
             std::lock_guard<std::mutex> l(m_);
-            local_hist_.add(h.timestamp_ns, p);
             ctl_valid_ = h.controller_pos_valid;
             for (int k = 0; k < 2; ++k) ctl_pos_[k] = {h.controller_pos[k][0], h.controller_pos[k][1], h.controller_pos[k][2]};
-            ++count_;
-            continue;
         }
-        if (pc_addr_.load() != 0 && from != pc_addr_.load()) continue;  // another setup's PC
-        pc_ctl_ = h.pc_controllers;
-        pc_pose_at_ = now;
+        if (!local && pc_addr_.load() != 0 && from != pc_addr_.load()) continue;  // another setup's PC
+        if (!local) {  // our PC, tracking the headset: streaming
+            pc_ctl_ = h.pc_controllers;
+            pc_pose_at_ = now;
+        }
+        if (!local && now - local_last < 1'000'000'000) continue;  // the Frame's own poses are arriving: use those
         std::lock_guard<std::mutex> l(m_);
-        if (from != pose_sender_) {
-            pc_hist_.clear();
-            clock_ = {};
-            pose_sender_ = from;
-        }
-        pc_hist_.add(clock_.map(h.timestamp_ns, now), p);
+        if (local != from_local_ && !hist_.empty()) hist_.clear();  // switched source: different clock
+        from_local_ = local;
+        hist_.add(clock_.map(h.timestamp_ns, now), p);
         ++count_;
     }
 }

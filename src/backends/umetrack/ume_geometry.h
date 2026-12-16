@@ -83,7 +83,7 @@ struct CropCamera {
 };
 
 // How many of `points` (head frame) land inside the camera's image.
-int visible_points(const SourceCamera& cam, const Vec3* points, int n, Vec3* visible = nullptr);
+int visible_points(const SourceCamera& cam, const Vec3* points, int n);
 
 // Straight down, projecting head-up into each image can roll two crops of the
 // same hand in opposite directions. Use a shared forward reference as the ray

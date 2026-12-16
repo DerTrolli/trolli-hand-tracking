@@ -208,7 +208,7 @@ public:
         if (searching_now && in.search_hint && (!meta_direct_ || in.verify_detector_seeds)) {
             Hand3D hint{};
             hint.joints = *in.search_hint;
-            seed_other_cameras(hint, in, meta_direct_ ? 1 : cams_.size(), in.search_hint_scale);
+            seed_other_cameras(hint, in, meta_direct_ ? 1 : cams_.size());
         }
         std::vector<Image> imgs(cams_.size());
         for (size_t k = 0; k < cams_.size(); ++k) {
@@ -349,7 +349,7 @@ public:
 
 private:
     // A hand found in 3D: start following it in cameras that see it but don't follow it yet (no detector needed).
-    void seed_other_cameras(const Hand3D& h, const BackendInput& in, size_t remaining, float crop_scale = 1.0f) {
+    void seed_other_cameras(const Hand3D& h, const BackendInput& in, size_t remaining) {
         for (auto& cp : cams_) {
             Cam& cam = *cp;
             int w = 0, ht = 0;
@@ -375,7 +375,6 @@ private:
                 if (!t.active && !slot) slot = &t;
             }
             if (known || !slot) continue;
-            r.size *= crop_scale;
             slot->active = true;  // checked by the landmark model next frame
             slot->seeded = true;
             slot->rect = r;

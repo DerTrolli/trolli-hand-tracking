@@ -254,16 +254,13 @@ Mat4 wrist_from_mediapipe(const std::array<Vec3, kLandmarks>& open, const std::a
 
 // ---------------------------------------------------------------- Crops
 
-int visible_points(const SourceCamera& cam, const Vec3* points, int n, Vec3* visible) {
+int visible_points(const SourceCamera& cam, const Vec3* points, int n) {
     Mat4 cam_from_head = cam.head_from_camera.inverse();
     int count = 0;
     for (int i = 0; i < n; ++i) {
         Vec3 p = cam_from_head.apply(points[i]);
         double u, v;
-        if (p.z > 0 && cam.kb4.project(p, u, v) && u >= 0 && v >= 0 && u <= cam.width - 1 && v <= cam.height - 1) {
-            if (visible) visible[count] = points[i];
-            ++count;
-        }
+        if (p.z > 0 && cam.kb4.project(p, u, v) && u >= 0 && v >= 0 && u <= cam.width - 1 && v <= cam.height - 1) ++count;
     }
     return count;
 }

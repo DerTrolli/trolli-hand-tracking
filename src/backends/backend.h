@@ -63,7 +63,6 @@ struct BackendInput {
     // A calibrated region for the public landmark finder to check on this image.
     // MediaPipe joint order, in head space. Never used as a returned pose.
     std::optional<std::array<Vec3, 21>> search_hint;
-    float search_hint_scale = 1.0f;      // crop width for this image-only hint
 };
 
 struct BackendOutput {

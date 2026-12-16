@@ -29,7 +29,6 @@
 
 #include "backends/backend.h"
 #include "backends/hand_visibility.h"
-#include "backends/umetrack/close_hand_recovery.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/mediapipe/mp_hands.h"
 #include "backends/ort_session.h"
@@ -83,7 +82,6 @@ struct Track {
     bool seeded = false;                        // first frame: crops from seed_points, no memory
     bool guess = false;                         // started from Meta's box alone: hidden until the model is sure
     bool probe = false;                         // one camera measurement at a proposed location, never a pose itself
-    bool wide_probe = false;                    // widen only this probe's crop around the last confirmed hand
     std::array<float, 128> mv{};                // this frame's image features (Meta V32), for microgestures
     bool mv_fresh = false;
     std::vector<float> mem;  // input is zero-filled until the first successful estimate
@@ -196,7 +194,6 @@ public:
         search_interval_ms_ = cfg.get_double("umetrack_search_interval_ms", 1000);
         reacquire_ms_ = std::clamp(cfg.get_double("umetrack_reacquire_ms", 125), 50.0, 1000.0);
         independent_recovery_ = cfg.get_bool("umetrack_independent_recovery", true);
-        wide_recovery_ = cfg.get_bool("umetrack_wide_recovery", false);
         // Right after a hand is found the other one is usually coming up too: search faster for a few seconds.
         after_find_s_ = cfg.get_double("umetrack_search_after_find_s", 3);
         after_find_ms_ = cfg.get_double("umetrack_search_after_find_ms", 250);
@@ -242,9 +239,6 @@ public:
         doubt_sigma_ = static_cast<float>(cfg.get_double("umetrack_doubt_unc", 0.017));
         doubt_frames_ = std::max(1, cfg.get_int("umetrack_doubt_frames", 3));
         bridge_ms_ = cfg.get_double("umetrack_bridge_ms", 150);
-        close_bridge_ms_ = cfg.get_double("umetrack_close_bridge_ms", 0);
-        close_blend_ms_ = std::clamp(cfg.get_double("umetrack_close_blend_ms", 55), 0.0, 120.0);
-        close_crops_ = cfg.get_bool("umetrack_close_crops", false);
         confident_check_factor_ = std::max(1, cfg.get_int("umetrack_confident_check_factor", 2));
         size_final_ = std::max(size_samples_, cfg.get_int("umetrack_size_samples_final", 500));
         min_visible_ = cfg.get_int("umetrack_min_visible_landmarks", 11);
@@ -478,7 +472,6 @@ public:
                 if (now == was) continue;
                 ++search_epoch_;
                 priority_start_[s] = {};
-                close_recovery_[s] = {};
                 if (now) drop(s, "controller in hand");
                 if (independent_recovery_) recovery_[s] = {};
                 rejected_seeds_ &= ~(1u << s);
@@ -530,7 +523,6 @@ public:
             // follow empty space. Keep the last confirmed locations as hints, then look on the new frames.
             for (int s = 0; s < 2; ++s) {
                 drop(s, "camera stream interrupted");
-                close_recovery_[s] = {};
                 // Deadlines and timestamps from the old camera clock cannot order new images.
                 if (ts < cur_ts_) recovery_[s] = {};
                 else recovery_[s].next = 0;
@@ -561,7 +553,6 @@ public:
             for (int s = 0; s < 2; ++s) {
                 seen_valid_[s] = lost_valid_[s] = false;
                 recovery_[s] = {};
-                close_recovery_[s] = {};
                 priority_start_[s] = {};
             }
             std::fprintf(stderr, "fht-trackerd: umetrack: tracking %s\n",
@@ -627,7 +618,6 @@ public:
                 continue;
             }
             t.lost_views = 0;
-            if (t.probe && t.wide_probe) ++stats_.wide_probes[s];
             ++stats_.net_frames;
             const std::array<int, 2> cameras{t.crops.front().camera, t.crops.size() == 2 ? t.crops.back().camera : -1};
             if (t.prev_cams[0] >= 0 && cameras != t.prev_cams) ++stats_.cam_changes;
@@ -702,7 +692,6 @@ public:
                 t.active = false;
                 continue;
             }
-            if (t.wide_probe) ++stats_.wide_accepted[s];
             t.probe = false;
         }
 
@@ -805,7 +794,6 @@ public:
 
         // 5. Output.
         BackendOutput o;
-        CloseHandRecovery::Points displayed[2]{};
         o.hands[0].side = Side::Left;
         o.hands[1].side = Side::Right;
         for (int s = 0; s < 2; ++s) {
@@ -877,7 +865,6 @@ public:
                     }
                 }
                 h.joints = to_head(predicted);
-                if (close_bridge_ms_ > 0) displayed[s] = predicted;
                 ++stats_.bridged;
             } else if (t.skip && t.fill_ok) {
                 // Half-rate frame with the motion model: its prediction for this frame (fingers keep moving).
@@ -893,7 +880,6 @@ public:
                 std::array<Vec3, kMpJoints> w = t.mp;
                 ease_view_change(t, w);
                 for (int j = 0; j < kMpJoints; ++j) shift[j] = w[j] - t.mp[j];
-                if (close_bridge_ms_ > 0) displayed[s] = w;
                 h.joints = to_head(w);
             }
             // No smoothing here: the drivers smooth in room space (head turns don't drag the hands).
@@ -917,7 +903,6 @@ public:
             }
             o.hands[s].pose_only = t.pose_only || bridge;
         }
-        if (close_bridge_ms_ > 0) apply_close_recovery(o, displayed, ts);
         if (independent_recovery_ && finish_recovery_frame()) start_background(in);
         debug_dump();
         still_test();
@@ -931,50 +916,6 @@ public:
     }
 
 private:
-    void apply_close_recovery(BackendOutput& out, CloseHandRecovery::Points (&displayed)[2], int64_t ts) {
-        for (int s = 0; s < 2; ++s) {
-            auto& hand = out.hands[s];
-            const Track& track = tracks_[s];
-            auto& recovery = close_recovery_[s];
-            auto& shown = displayed[s];
-            if (paused_ & (1 << s)) continue;
-            if (!hand.tracked || (hand.predicted && !track.skip)) {
-                CloseHandRecovery::Points estimated;
-                if (recovery.predict(ts, close_bridge_ms_, world_from_head_.position, estimated)) {
-                    const auto& other = out.hands[1 - s];
-                    // Do not display a second estimated hand on top of a
-                    // different, successfully measured wrist.
-                    if (!other.tracked || other.predicted ||
-                        distance(transform(head_from_world_, estimated[0]), other.pos(Joint::Wrist)) >= 0.05f) {
-                        Hand3D h;
-                        h.right = s == 1;
-                        h.joints = to_head(estimated);
-                        hand = mediapipe::to_openxr(h, ts);
-                        hand.pose_only = hand.predicted = true;
-                        out.has_ahead[s] = false;
-                        shown = estimated;
-                        ++stats_.close_bridged;
-                    }
-                }
-                recovery.missed(hand.tracked, ts, shown);
-                continue;
-            }
-            if (hand.predicted) continue;  // deliberate half-rate update, not a tracking loss
-            if (recovery.recover(ts, close_blend_ms_, world_from_head_.position, shown)) {
-                Hand3D h;
-                h.right = s == 1;
-                h.presence = hand.confidence;
-                h.joints = to_head(shown);
-                hand = mediapipe::to_openxr(h, ts);
-                hand.pose_only = true;
-                out.has_ahead[s] = false;
-                ++stats_.close_blended;
-            }
-            if (track.strict_ts == ts && ts > 0)
-                recovery.measure(ts, track.mp, world_from_head_.position);
-        }
-    }
-
     void world_cams(const Pose& world_from_head, std::vector<SourceCamera>& out) const {
         out = cams_;
         Mat4 w = Mat4::from_pose(world_from_head);
@@ -1305,8 +1246,6 @@ private:
                 const unsigned phase = recent ? hint.attempts++ % 4 : 1;
                 if (phase % 2 == 0) {
                     job->in.search_hint = to_head(hint.mp);
-                    if (wide_recovery_ && phase == 2)
-                        job->in.search_hint_scale = 1.25f;
                 } else {
                     auto across = to_head(tracks_[1 - target].good_mp);
                     for (auto& p : across) p.x = -p.x;
@@ -1504,12 +1443,8 @@ private:
             const bool recent = hint.ts > 0 && cur_ts_ >= hint.ts && cur_ts_ - hint.ts < 2'000'000'000;
             const bool paired = other.active && other.good_ts && !other.guess && !other.doubt;
             if (!recent && !paired) continue;
-            // Keep the usual first attempt. Then alternate a wider last-wrist crop
-            // with normal local and mirrored crops without increasing inference cadence.
-            const bool vary_local_crop = wide_recovery_ && recent;
-            const unsigned phase = hint.attempts % 4;
-            const bool wide = vary_local_crop && phase == 1;
-            const bool mirror = paired && (vary_local_crop ? phase == 3 : phase % 2 == 1);
+            // Keep the usual first attempt, then alternate local and mirrored crops.
+            const bool mirror = paired && hint.attempts % 2 == 1;
             auto mp = hint.mp;
             if (paired && recent && cur_ts_ - hint.ts <= 150'000'000 && !hint.attempts) {
                 Vec3 motion = hint.vel * (static_cast<float>(cur_ts_ - hint.ts) * 1e-9f);
@@ -1530,7 +1465,6 @@ private:
             if (paired && distance(mp[0], other.good_mp[0]) < 0.12f) continue;
             start_track(s, mp);
             tracks_[s].probe = true;
-            tracks_[s].wide_probe = wide;
         }
     }
 
@@ -1607,7 +1541,6 @@ private:
         const auto& hint = recovery_[t.right ? 1 : 0];
         const bool recent = hint.ts > 0 && cur_ts_ >= hint.ts && cur_ts_ - hint.ts < 2'000'000'000;
         float focal = t.probe && !recent ? 0.75f : 0.95f;
-        if (t.probe && t.wide_probe) focal = 0.72f;
         if (emm) {  // already aimed by the prediction; still widen for fast hands
             focal -= 0.2f * std::min(length(t.vel), 1.0f);
         } else if (!t.seeded && t.pos_ts && cur_ts_ > t.pos_ts) {
@@ -1627,32 +1560,11 @@ private:
         std::sort(ranked.begin(), ranked.end(), [](auto a, auto b) { return a.first > b.first; });
         const Vec3 reference = crop_up(up_world_, world_from_head_.orientation,
                                        center_of(t.mp) - world_from_head_.position, ranked.size() >= 2);
-        constexpr int kClosePartialLandmarks = 17;
-        const bool close = close_crops_ && !t.seeded && !t.probe && t.good_frames >= 3 &&
-                           distance(current[5], world_from_head_.position) <= 0.35f;
-        for (const auto& [n_visible, camera] : ranked) {
+        for (const auto& [visible, camera] : ranked) {
+            (void)visible;
             const SourceCamera& source = fcams_[camera];
             CropCamera c;
             bool valid = make_crop(source, pts.data(), static_cast<int>(pts.size()), t.right, reference, focal, c);
-            if (close && valid && n_visible <= kClosePartialLandmarks) {
-                // Off-image fingertips and synthetic open-hand points can
-                // make a near crop much wider than the visible hand.
-                std::array<Vec3, 3 * kLandmarks> visible;
-                int count = visible_points(source, pts.data(), static_cast<int>(pts.size()), visible.data());
-                CropCamera tight;
-                if (make_crop(source, visible.data(), count, t.right, reference, focal, tight) &&
-                    tight.f > c.f * 1.08 && tight.f <= c.f * 1.60) {
-                    c = tight;
-                    ++stats_.close_crops;
-                }
-            } else if (close && !valid && n_visible >= kClosePartialLandmarks) {
-                // An established close hand can be mostly on camera while
-                // the synthetic open/neutral extension makes the crop invalid.
-                std::array<Vec3, kLandmarks> visible;
-                const int count = visible_points(source, pts.data(), kLandmarks, visible.data());
-                valid = make_crop(source, visible.data(), count, t.right, reference, focal, c);
-                if (valid) ++stats_.close_crops;
-            }
             if (!valid) continue;
             t.crops.push_back({c, camera});
             if (t.crops.size() == 2) break;
@@ -2224,9 +2136,6 @@ private:
                                  (max_skips_ > 1 ? ", more than one in a row " + std::to_string(stats_.second_skipped) : std::string()) + ")"
                            : ""))
                          .c_str());
-        if (stats_.close_bridged || stats_.close_blended || stats_.close_crops)
-            std::fprintf(stderr, "fht-trackerd: umetrack: close hands: %d estimated, %d blending on return, %d adjusted crops\n",
-                         stats_.close_bridged, stats_.close_blended, stats_.close_crops);
         if (emm_on_ && stats_.emm_runs)
             std::fprintf(stderr, "fht-trackerd: umetrack: motion model: %.2f ms per run x%d, crops aimed %d, gaps bridged %d, "
                          "look-aheads sent %d, half-rate frames filled %d; look-ahead off by %.1f mm at the wrist (%.0f max), "
@@ -2264,9 +2173,6 @@ private:
                              s ? "right" : "left",
                              stats_.recovery_alternatives[s], stats_.recovery_rechecks[s], stats_.recovery_verified[s],
                              stats_.recovery_local_checks[s], stats_.recovery_detector_fallbacks[s]);
-            if (stats_.wide_probes[s])
-                std::fprintf(stderr, "fht-trackerd: umetrack: %s wider wrist probes: %d of %d accepted\n",
-                             s ? "right" : "left", stats_.wide_accepted[s], stats_.wide_probes[s]);
         }
         if (stats_.net_frames)
             std::fprintf(stderr, "fht-trackerd: umetrack: the cameras a hand was seen with changed on %d%% of network runs (x%d)\n",
@@ -2303,8 +2209,6 @@ private:
         int guesses_kept = 0, guesses_rejected = 0;
         int recovery_alternatives[2]{}, recovery_rechecks[2]{}, recovery_verified[2]{};
         int recovery_local_checks[2]{}, recovery_detector_fallbacks[2]{};
-        int wide_probes[2]{}, wide_accepted[2]{};
-        int close_bridged = 0, close_blended = 0, close_crops = 0;
         int emm_bridged = 0, emm_crops = 0, emm_runs = 0, emm_ahead = 0, emm_filled = 0, ahead_err_n = 0;
         double ahead_err = 0, ahead_err_max = 0, ahead_tip_err = 0;
         double ahead2_err = 0, ahead2_err_max = 0, ahead2_tip_err = 0, ahead_steady = 0, ahead2_steady = 0, ahead2_steady_max = 0;
@@ -2356,7 +2260,6 @@ private:
     std::vector<const CameraFrame*> frame_images_;  // reset before each foreground frame
     Pose world_from_head_{};
     Pose head_from_world_{};
-    CloseHandRecovery close_recovery_[2];
     Vec3 up_world_{0, 1, 0};
     bool room_ = false;
     std::vector<std::string> names_;
@@ -2376,7 +2279,6 @@ private:
     double reacquire_ms_ = 125;
     int priority_side_ = -1;
     bool independent_recovery_ = true;
-    bool wide_recovery_ = false;
     struct RecoveryCrop {
         std::array<Vec3, kMpJoints> mp{};
         Vec3 vel{};
@@ -2611,8 +2513,6 @@ private:
     float existence_min_ = 0.5f;
     int mem_hw_ = 6;
     double bridge_ms_ = 150;
-    double close_bridge_ms_ = 0, close_blend_ms_ = 55;
-    bool close_crops_ = false;
     int confident_check_factor_ = 2;
     int64_t cur_ts_ = 0;
     int confident_factor_ = 10;

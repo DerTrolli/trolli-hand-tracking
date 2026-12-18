@@ -6,6 +6,10 @@
 // Usage: fht-trackerd [--config <file>] [--backend <name>] [--seconds N]
 // Config: ~/.config/frame-hand-tracking/handtracking.conf (reloaded live; backend changes need a restart).
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +19,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -34,6 +40,8 @@
 #include "common/cpu_place.h"
 #include "common/cpu_watch.h"
 #include "common/udp.h"
+#include "daemon/auto_camera_rate.h"
+#include "daemon/playtime_profile.h"
 #include "daemon/camtap_source.h"
 #include "daemon/frame_sets.h"
 #include "daemon/det_recorder.h"
@@ -49,6 +57,33 @@ namespace {
 
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop = true; }
+
+bool auto_camera_rate_selected(const std::string& choice) {
+    std::string word;
+    return (std::ifstream(choice) >> word) && word == "auto";
+}
+
+bool request_auto_camera_rate(const std::string& choice, const std::string& fifo, AutoCameraRate::Rate rate) {
+    const std::string lock_path = choice + ".lock";
+    const int lock = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock < 0) return false;
+    bool sent = false;
+    // fast_hands.sh uses the same lock when changing the preference.
+    if (flock(lock, LOCK_EX | LOCK_NB) == 0 && auto_camera_rate_selected(choice)) {
+        const int ctl = open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        if (ctl >= 0) {
+            struct stat st {};
+            const char* cmd = rate == AutoCameraRate::Rate::Sixty ? "fast 60\n" : "fast off\n";
+            if (fstat(ctl, &st) == 0 && S_ISFIFO(st.st_mode) && st.st_uid == getuid()) {
+                const auto n = std::strlen(cmd);
+                sent = write(ctl, cmd, n) == static_cast<ssize_t>(n);
+            }
+            close(ctl);
+        }
+    }
+    close(lock);
+    return sent;
+}
 
 void log(const char* fmt, ...) {
     char buf[1024];
@@ -335,6 +370,7 @@ int main(int argc, char** argv) {
     std::atomic<int64_t> backend_us_total{0}, backend_us_max{0};
     std::atomic<int64_t> latency_us_total{0}, latency_us_max{0}, arrive_us_total{0};
     std::atomic<bool> backend_ready{false};
+    std::atomic<Clock::duration::rep> last_hand_measurement[2]{};
     CameraRig rig_used;
     std::set<int> mismatched_cameras;
     DetRecorder det_rec;
@@ -558,6 +594,12 @@ int main(int argc, char** argv) {
             BackendOutput o = backend->process(in);
             for (int k = 0; k < 2; ++k)
                 if (in.paused & (1 << k)) o.hands[k].tracked = false;  // every backend, even ones that ignore it
+            const auto measured_at = t0.time_since_epoch().count();
+            for (int k = 0; k < 2; ++k) {
+                const auto& hand = o.hands[k];
+                if (!hand.tracked || !hand.predicted)
+                    last_hand_measurement[k].store(hand.tracked ? measured_at : 0, std::memory_order_relaxed);
+            }
             {
                 std::lock_guard<std::mutex> pl(pace_m);
                 cpu_watch.end();
@@ -829,6 +871,16 @@ int main(int argc, char** argv) {
     // fast_hands_max_rate: in fast camera mode (no dark frames), track at most this many sets a second (0 = every
     // one). Saves battery when the cameras run faster than wanted. Read live.
     int fast_cap = cfg.get_int("fast_hands_max_rate", 0);
+    const std::string fast_choice = (std::filesystem::path(config_path).parent_path() / "fast_hands").string();
+    const std::string modeswitch = "/run/user/" + std::to_string(getuid()) + "/fht-camtap.ctl";
+    const bool camera_rate_available = backend_name != "synthetic" && backend_name != "null";
+    AutoCameraRate auto_rate;
+    PlaytimeProfile power_profile;
+    bool playtime = false;
+    Clock::time_point next_auto_poll{}, next_auto_command{};
+    ino_t modeswitch_inode = 0;
+    bool auto_rate_on = false, auto_rate_error = false;
+    Clock::time_point next_choice_check{};
     int64_t last_emit_ts = 0;
     uint64_t capped = 0;
     std::vector<std::pair<int, int>> dimensions;
@@ -1018,6 +1070,56 @@ int main(int argc, char** argv) {
             clock_logged = false;
         }
         auto now = Clock::now();
+        if (camera_rate_available && now >= next_auto_poll) {
+            // Only sample the preference at the normal config cadence. A command rechecks it under lock.
+            bool selected = auto_rate_on;
+            if (now >= next_choice_check) {
+                selected = auto_camera_rate_selected(fast_choice);
+                next_choice_check = now + std::chrono::seconds(1);
+            }
+            next_auto_poll = selected ? now + std::chrono::milliseconds(50) : next_choice_check;
+            if (auto_rate_on != selected) {
+                auto_rate = {};
+                auto_rate_on = selected;
+                auto_rate_error = false;
+                next_auto_command = {};
+                log("Tracking frequency Auto %s", selected ? "enabled" : "disabled");
+            }
+            if (selected) {
+                if (const bool current = power_profile.poll(now); current != playtime) {
+                    playtime = current;
+                    next_auto_command = {};
+                    log("Tracking frequency Auto: %s", playtime ? "Playtime profile, keeping cameras at the normal rate"
+                                                       : "left Playtime profile");
+                }
+                struct stat st {};
+                const ino_t inode = lstat(modeswitch.c_str(), &st) == 0 && S_ISFIFO(st.st_mode) ? st.st_ino : 0;
+                if (modeswitch_inode != inode) {
+                    auto_rate = {};
+                    modeswitch_inode = inode;
+                    next_auto_command = {};
+                }
+                auto fresh = [&](int side) {
+                    const auto stamp = last_hand_measurement[side].load(std::memory_order_relaxed);
+                    return stamp && now - Clock::time_point(Clock::duration(stamp)) < std::chrono::milliseconds(150);
+                };
+                const bool running = armed && was_connected;
+                const bool left = running && fresh(0);
+                const bool right = running && fresh(1);
+                const auto want = auto_rate.update(now, left && right, left || right, playtime);
+                if (want != AutoCameraRate::Rate::Unknown && now >= next_auto_command) {
+                    if (request_auto_camera_rate(fast_choice, modeswitch, want)) {
+                        auto_rate.applied(now, want);
+                        auto_rate_error = false;
+                        log("Tracking frequency Auto requested %s", want == AutoCameraRate::Rate::Sixty ? "60 Hz" : "Off");
+                    } else if (!auto_rate_error) {
+                        auto_rate_error = true;
+                        log("Tracking frequency Auto waiting for live camera switching");
+                    }
+                    next_auto_command = now + std::chrono::seconds(1);
+                }
+            }
+        }
         if (now - last_reload > std::chrono::seconds(1)) {
             last_reload = now;
             if (uint32_t pc = head_feed.pc_address(); pc && pc != out.last_found) out.configure(cfg, pc);
@@ -1190,6 +1292,7 @@ int main(int argc, char** argv) {
 
     box.cv.notify_all();
     worker.join();
+    if (auto_rate_on) request_auto_camera_rate(fast_choice, modeswitch, AutoCameraRate::Rate::Normal);
     clear_active_model();
     log("stopped");
     return 0;

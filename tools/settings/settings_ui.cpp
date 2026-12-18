@@ -100,7 +100,7 @@ struct Page::Impl {
     int running = -1;
     std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
     bool in_update = false, changed = true;
-    std::string fast;  // tracking frequency now: off | 60 | 90 (45: left by 1.1.x in XRService's file)
+    std::string fast;  // tracking frequency now: off | auto | 60 | 90 (45: left by 1.1.x in XRService's file)
     Rml::ElementDocument* doc = nullptr;
     Rml::DataModelHandle model;
 
@@ -227,8 +227,10 @@ struct Page::Impl {
                 // controllers stopped tracking at 90, 2026-12-09).
                 std::string fh = pending.count("fast_hands") ? pending["fast_hands"] : fast;
                 Row f = choice("fast_hands", "Tracking frequency",
-                               "The higher this is, the more power is consumed. 90 Hz disables controller tracking.",
-                               fh == "45" ? std::string("off") : fh, {{"off", "Default"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
+                               "Auto: 60 Hz while both hands are tracked. 90 Hz: controllers stop tracking. Higher rates "
+                               "use more battery.",
+                               fh == "45" ? std::string("off") : fh,
+                               {{"off", "Default"}, {"auto", "Auto 60 Hz"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
                 f.pending = pending.count("fast_hands") != 0;
                 if (!paths.xrservice_settings.empty() && !hooks.fast_hands) f.off = true;
                 if (fh.rfind("mode ", 0) == 0) f.note = "XRService's settings have camera " + fh + " (set by hand)";
@@ -322,7 +324,8 @@ struct Page::Impl {
         chips.clear();
         // Tracking frequency rides on the first chip (a chip of its own squeezed the title).
         bool fast_on = fast == "45" || fast == "60" || fast == "90";
-        chips.push_back({enabled ? (fast_on ? "Tracking on, " + fast + " Hz" : std::string("Tracking on")) : "Tracking off",
+        chips.push_back({enabled ? (fast == "auto" ? "Tracking on, Auto 60 Hz"
+                                                  : fast_on ? "Tracking on, " + fast + " Hz" : "Tracking on") : "Tracking off",
                          enabled ? 2 : 1});
         std::string b = backend_now();  // what's running (not a choice waiting for Apply)
         if (b == "auto") {  // as the tracker resolves it (resolve_backend)
@@ -450,7 +453,7 @@ struct Page::Impl {
                 fh = it->second;
                 pending.erase(it);
                 // The tracker's cap follows the choice (it reads it live): the cameras may run faster than chosen.
-                tracker.set("fast_hands_max_rate", fh == "off" ? "0" : fh);
+                tracker.set("fast_hands_max_rate", fh == "auto" ? "60" : fh == "off" ? "0" : fh);
             }
             bool restart = !pending.empty();
             for (auto& kv : pending) tracker.set(kv.first, kv.second);

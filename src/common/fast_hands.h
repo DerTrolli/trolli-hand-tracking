@@ -33,7 +33,7 @@ inline std::string read_fast_hands_xrs(const std::string& path) {
     return m == 2 ? "45" : m == 3 ? "60" : m == 4 ? "90" : "mode " + std::to_string(m);
 }
 
-// Tracking frequency as chosen (since 2026-12-09 it switches live, through camtap): config_dir/fast_hands, "off" / "60" / "90". Without that file, what an older version left in XRService's settings file.
+// Tracking frequency as chosen (since 2026-12-09 it switches live, through camtap): config_dir/fast_hands, "off" / "auto" / "60" / "90". Without that file, what an older version left in XRService's settings file.
 inline std::string read_fast_hands(const std::string& config_dir, const std::string& xrs) {
     if (FILE* f = std::fopen((std::filesystem::path(config_dir) / "fast_hands").c_str(), "r")) {
         char buf[16] = {};
@@ -41,7 +41,7 @@ inline std::string read_fast_hands(const std::string& config_dir, const std::str
         std::fclose(f);
         std::string v(buf, n);
         while (!v.empty() && (v.back() == '\n' || v.back() == ' ' || v.back() == '\r')) v.pop_back();
-        if (v == "off" || v == "60" || v == "90") return v;
+        if (v == "off" || v == "auto" || v == "60" || v == "90") return v;
     }
     return read_fast_hands_xrs(xrs);
 }

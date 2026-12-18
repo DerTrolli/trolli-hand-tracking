@@ -1,0 +1,33 @@
+# Checks the gaze select and touch parts of the SteamVR driver: the driver builds (Linux x64) and the small native
+# tests of their headers (gaze ray/hit/lessons, touch logic and geometry) pass.
+name: Gaze and touch tests
+on:
+  push:
+    paths: ['drivers/steamvr/**', 'tests/gaze/**', 'tests/touch/**', '.github/workflows/gaze-touch-tests.yml']
+  pull_request:
+    paths: ['drivers/steamvr/**', 'tests/gaze/**', 'tests/touch/**', '.github/workflows/gaze-touch-tests.yml']
+  workflow_dispatch:
+jobs:
+  driver:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ ninja-build
+      - name: Build the driver
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFHT_BUILD_STEAMVR_DRIVER=ON -DFHT_BUILD_SETTINGS=OFF -DFHT_BUILD_TESTS=OFF
+          cmake --build build --target driver_fht
+      - name: Native tests
+        run: |
+          set -e
+          for t in tests/gaze/test_gaze_hit tests/gaze/test_lesson; do
+            g++ -std=c++17 -O1 -Wall -Idrivers/steamvr $t.cpp -o build/$(basename $t)
+          done
+          g++ -std=c++17 -O1 -Idrivers/steamvr tests/gaze/test_gaze_ray.cpp -o build/test_gaze_ray   # runs with the Python reader in the Trolli Tools repo
+          build/test_gaze_hit build/hit
+          build/test_lesson
+          for t in tests/touch/test_*.cpp; do
+            g++ -std=c++17 -O1 -Wall -Idrivers/steamvr -Itests/touch $t -o build/$(basename $t .cpp)
+            build/$(basename $t .cpp)
+          done

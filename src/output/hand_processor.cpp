@@ -75,7 +75,26 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
     f.hand = in;
     f.hand.side = side_;
     static constexpr Joint kTips[4] = {Joint::IndexTip, Joint::MiddleTip, Joint::RingTip, Joint::LittleTip};
+    // A pose-only frame (an unsure fast-moving hand, or a short bridge over a missed one) neither starts nor ends a
+    // click: it keeps the last measured frame's controls. Releasing on it dropped a held pinch for one frame and
+    // pressed it again, which broke drags and doubled clicks. Bounded: after 200 ms the controls release.
+    if (in.tracked && in.pose_only && have_controls_ && in.timestamp_ns - controls_ns_ <= 200'000'000) {
+        f.aim = aim_.update(f.hand, head);
+        std::copy(std::begin(last_controls_.pinch), std::end(last_controls_.pinch), std::begin(f.pinch));
+        f.grip = last_controls_.grip;
+        f.buttons = static_cast<uint8_t>(last_controls_.buttons & ~wire::kSystem);
+        if (in.timestamp_ns < system_until_) f.buttons |= wire::kSystem;
+        for (int i = 0; i < 8; ++i)
+            if (in.timestamp_ns < gesture_until_[i]) f.gestures |= static_cast<uint8_t>(1 << i);
+        f.gestures |= last_controls_.gestures & (wire::kIndexPoint | wire::kRecenterHeld);
+        const bool click = (f.buttons & wire::kIndexPinch) != 0 && !dashboard_.armed();
+        Pose to_room = room_valid_ ? room_head_ * inverse(head) : Pose{};
+        f.aim = inverse(to_room) * pin_.update(to_room * f.aim, click, in.timestamp_ns);
+        ++stats.frames;
+        return f;
+    }
     if (!in.tracked || in.pose_only) {
+        have_controls_ = false;
         // Keep the pointer filter on the live hand. Treat gesture state as
         // released, so a less certain finger shape cannot start a click.
         if (in.tracked) f.aim = aim_.update(f.hand, head);
@@ -297,6 +316,9 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         f.pinch[0] = shape(f.pinch[0], (f.buttons & wire::kIndexPinch) != 0);
         for (int i = 1; i < 4; ++i) f.pinch[i] = shape(f.pinch[i], other_click[i]);
     }
+    last_controls_ = f;
+    have_controls_ = true;
+    controls_ns_ = in.timestamp_ns;
     return f;
 }
 

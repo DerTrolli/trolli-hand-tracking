@@ -865,6 +865,35 @@ static void test_processor_hybrid_without_model() {
     CHECK((f.buttons & wire::kIndexPinch) != 0);
 }
 
+static void test_processor_pose_only_keeps_pinch() {
+    // A pose-only frame (unsure or bridged) keeps a held pinch instead of releasing it for one frame, and can't start
+    // one. A pose-only run longer than 200 ms releases it.
+    Config cfg;
+    cfg.set("dashboard_gesture", "0");
+    Pose head, at{{0.2f, -0.3f, -0.4f}, {}};
+    HandProcessor proc(Side::Right);
+    proc.configure(cfg);
+    auto frame = [&](int ms, float pinch, bool pose_only) {
+        HandState h = make_synthetic_hand(Side::Right, at, {pinch, 0}, ms * 1'000'000LL);
+        h.pose_only = pose_only;
+        return proc.process(h, head);
+    };
+    frame(0, 0, false);
+    HandFrame f = frame(30, 1, false);
+    CHECK((f.buttons & wire::kIndexPinch) != 0);
+    f = frame(60, 0.5f, true);  // a fast move: the fingers look apart, but the frame is unsure
+    CHECK((f.buttons & wire::kIndexPinch) != 0);
+    f = frame(90, 1, false);  // still the same press: no release in between
+    CHECK((f.buttons & wire::kIndexPinch) != 0);
+    f = frame(120, 0, false);
+    CHECK((f.buttons & wire::kIndexPinch) == 0);
+    f = frame(150, 1, true);  // pose-only can't start a click
+    CHECK((f.buttons & wire::kIndexPinch) == 0);
+    frame(180, 1, false);
+    for (int ms = 210; ms <= 420; ms += 30) f = frame(ms, 1, true);
+    CHECK((f.buttons & wire::kIndexPinch) == 0);  // held past 200 ms of pose-only frames: released
+}
+
 static void test_processor_hybrid_pinch() {
     Config cfg;
     cfg.set("pinch_mode", "hybrid");
@@ -2019,6 +2048,7 @@ int main() {
     test_wrist_turn();
     test_skeleton_anchor();
     test_thumb_knuckle_and_twist_fit();
+    test_processor_pose_only_keeps_pinch();
     test_processor_hybrid_pinch();
     test_processor_hybrid_without_model();
     test_frame_sets();

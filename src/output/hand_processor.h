@@ -49,6 +49,10 @@ private:
     DashboardGesture dashboard_;
     DashboardSettings dash_s_;
     bool palm_pinch_ = false, dashboard_blocked_ = false;
+    // The controls of the last measured frame, which pose-only frames keep (see process()).
+    HandFrame last_controls_{};
+    bool have_controls_ = false;
+    int64_t controls_ns_ = 0;
     float other_on_ = 0.85f;
     float grip_on_ = 0.7f;
 public:

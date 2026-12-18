@@ -129,6 +129,15 @@
       },
       {
         "control": "label",
+        "label": "Tracking on, Auto 60 Hz",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 0,
+          "/settings/driver_fht/tracking_status": 5
+        }
+      },
+      {
+        "control": "label",
         "label": "Active model: Meta’s models",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
@@ -370,6 +379,10 @@
             "label": "Default"
           },
           {
+            "value": "auto",
+            "label": "Auto 60 Hz"
+          },
+          {
             "value": "60",
             "label": "60 Hz"
           },
@@ -385,7 +398,7 @@
       },
       {
         "control": "label",
-        "label": "The higher this is, the more power is consumed. 90 Hz disables controller tracking.",
+        "label": "Auto uses 60 Hz while both hands are tracked. The higher this is, the more power is consumed. 90 Hz disables controller tracking.",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 0

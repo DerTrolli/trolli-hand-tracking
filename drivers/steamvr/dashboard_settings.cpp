@@ -338,7 +338,7 @@ private:
                 tracker.set("enabled", edit.value);
             } else if (key == "fast_hands") {
                 fast = edit.value;
-                tracker.set("fast_hands_max_rate", fast == "off" ? "0" : fast);
+                tracker.set("fast_hands_max_rate", fast == "auto" ? "60" : fast == "off" ? "0" : fast);
             }
         }
         if (!save(tracker)) {
@@ -453,7 +453,7 @@ private:
         it = changes.find("fast_hands");
         if (it != changes.end()) {
             const auto& value = std::get<std::string>(it->second);
-            if (one_of(value, {"off", "60", "90"})) {
+            if (one_of(value, {"off", "auto", "60", "90"})) {
                 camera_switching_ = camera_switch_pending();
                 stage("fast_hands", value, camera_switching_ && !camera_rate_.empty() ? camera_rate_ : fast_hands_);
             }
@@ -523,7 +523,7 @@ private:
         else if (tracker_running_ && enabled) active = StartingStatus;
         else standby = status_model(chosen);
         int tracking_status = !enabled ? 0 : fast_hands_ == "45" ? 2 : fast_hands_ == "60" ? 3
-                                            : fast_hands_ == "90" ? 4 : 1;
+                                            : fast_hands_ == "90" ? 4 : fast_hands_ == "auto" ? 5 : 1;
 
         auto hand = lower(tracker_.get_string("dashboard_hand", "either"));
         hand = hand == "both" ? "either" : choice(hand, {"either", "left", "right"});  // the tracker reads both as either
@@ -546,7 +546,7 @@ private:
             {"tracking_enabled", displayed("tracking_enabled", enabled ? "1" : "0") == "1"},
             {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack", "mediapipe"}))},
             {"umetrack_emm", displayed("umetrack_emm", tracker_.get_bool("umetrack_emm", false) ? "1" : "0") == "1"},
-            {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "60", "90"}))},
+            {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "auto", "60", "90"}))},
             {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "off"})},
             {"hand_color", custom_color_ ? "custom" : color_choice(disk_color_)},
             {"hand_model_when", choice(lower(driver_.get_string("hand_model_when", "auto")), {"auto", "dashboard", "always"})},

@@ -397,6 +397,7 @@ private:
         if (it != changes.end()) selected_tab_ = std::clamp(std::get<int>(it->second), 0, 2);
         select("hand_model", driver, {"ghost", "solid", "capsules", "glove", "off"});
         select("hand_model_when", driver, {"auto", "dashboard", "always"});
+        select("lost_hand_hold_ms", driver, {"0", "500", "1000", "2000", "3000"});
         select("streaming_hands", driver, {"frame", "controllers"});
         // One "Dashboard gesture" choice for dashboard_gesture (on/off) and dashboard_hand (which hand). Off keeps
         // the hand for when it's turned back on.
@@ -560,6 +561,7 @@ private:
             {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "auto", "60", "90"}))},
             {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "off"})},
             {"hand_color", custom_color_ ? "custom" : color_choice(disk_color_)},
+            {"lost_hand_hold_ms", choice(driver_.get_string("lost_hand_hold_ms", "0"), {"0", "500", "1000", "2000", "3000"})},
             {"hand_model_when", choice(lower(driver_.get_string("hand_model_when", "auto")), {"auto", "dashboard", "always"})},
             {"debug_skeleton", driver_.get_bool("debug_skeleton", false)},
             {"dashboard", dashboard ? hand : std::string("off")},

@@ -13,6 +13,7 @@
 #include <memory>
 
 #include "backends/backend.h"
+#include "backends/finder/trolli_finder.h"
 #include "backends/hand_visibility.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/mediapipe/meta_det.h"
@@ -33,6 +34,9 @@ struct Track {
     bool seeded = false;  // placed from the 3D hand seen by other cameras; confirm with the landmark model
     HandRect rect;
     HandLandmarks lm;
+    // Trolli finder (patch 0007): found in the current search, and whether assist set its side / found it.
+    bool fresh = false, assisted = false, from_ours = false;
+    float mp_right = 0;  // MediaPipe's own right_score at the find (assist may replace lm.right_score)
 };
 
 struct Cam {
@@ -50,6 +54,8 @@ struct Cam {
     double detect_ms = 0, landmark_ms = 0;
     int detect_runs = 0, landmark_runs = 0, seeds = 0;
     bool search = true;  // runs the palm finder (else only follows hands found by other cameras)
+    bool trolli = false;  // the Trolli finder looks at this camera's searches (trolli_finder_cameras)
+    finder::Gate gate;    // its boxes over this camera's searches: seen twice / still spot
     // This frame's finds from the shared detector pass (all searching cameras in one run of Meta's detector).
     bool batched = false;
     std::vector<MetaDetector::Found> batch_finds;
@@ -158,6 +164,10 @@ public:
             error = "no calibrated cameras";
             return false;
         }
+        // Trolli finder (patch 0007): off unless trolli_finder says otherwise, and then only inside a time window.
+        trolli_ = std::make_unique<finder::TrolliFinder>();
+        trolli_->init(cfg);
+        for (auto& c : cams_) c->trolli = trolli_->allowed() != finder::Mode::Off && c->search && trolli_->camera_wanted(c->name);
         if (!debug_dir_.empty()) mkdir(debug_dir_.c_str(), 0755);
         // Set by the UmeTrack backend when it runs Meta's tracking model: Meta's finds go straight to it as guessed
         // hands (no landmark check here), as in Meta's own runtime; its hand-existence score is the check.
@@ -511,9 +521,90 @@ private:
                     }
                 }
             }
+            // Trolli finder (patch 0007), on the same picture. Shadow: only noted. Assist: its sure left/right goes to
+            // the hand a palm find becomes, and its boxes no palm find fell in are tried as new hands too.
+            finder::Mode fmode = cam.trolli ? trolli_->mode_now() : finder::Mode::Off;
+            finder::SearchNote note;
+            std::vector<float> hint(finds.size(), -1.0f);  // assist: p_right for the find's hand, -1 = MediaPipe's own
+            std::vector<bool> extra(finds.size(), false);   // a find that came from our box alone
+            if (fmode != finder::Mode::Off) {
+                note.mode = fmode;
+                note.step = trolli_->step();
+                note.camera = cam.name;
+                note.ours = trolli_->find(img.data, img.width, img.height, img.stride, &note.ms);
+                trolli_->setup_gate(cam.gate);
+                note.gate = cam.gate.check(note.ours, std::chrono::duration<double>(Clock::now().time_since_epoch()).count());
+                for (const Track& t : cam.tracks)
+                    if (t.active) {
+                        int k = finder::TrolliFinder::match(note.ours, t.rect.cx, t.rect.cy);
+                        if (k >= 0) cam.gate.forget(note.ours[static_cast<size_t>(k)]);
+                    }
+                for (const HandRect& r : finds) note.palms.push_back({r.cx, r.cy, r.size});
+                // Direct mode (Meta's detector straight to Meta's tracking model): its finds are guesses, not finds.
+                auto centre = [](const HandLandmarks& g, float& x, float& y) {
+                    x = y = 0;
+                    for (int j = 0; j < kLandmarks; ++j) x += g.px[2 * j], y += g.px[2 * j + 1];
+                    x /= kLandmarks, y /= kLandmarks;
+                };
+                for (const HandLandmarks& g : guesses) {
+                    float x, y;
+                    centre(g, x, y);
+                    note.palms.push_back({x, y, 0});
+                }
+                if (fmode == finder::Mode::Assist) {
+                    auto sure = [&](const finder::Box& b) { return std::fabs(b.p_right - 0.5f) >= trolli_->side_min() - 0.5f; };
+                    std::vector<bool> covered(note.ours.size(), false);
+                    for (size_t i = 0; i < finds.size(); ++i) {
+                        int k = finder::TrolliFinder::match(note.ours, finds[i].cx, finds[i].cy);
+                        if (k < 0) continue;
+                        covered[static_cast<size_t>(k)] = true;
+                        if (sure(note.ours[static_cast<size_t>(k)])) hint[i] = note.ours[static_cast<size_t>(k)].p_right;
+                    }
+                    for (HandLandmarks& g : guesses) {
+                        float x, y;
+                        centre(g, x, y);
+                        int k = finder::TrolliFinder::match(note.ours, x, y);
+                        finder::SearchNote::Hand hn{x, y, g.right_score, g.presence, true, k, false, false};
+                        if (k >= 0) {
+                            covered[static_cast<size_t>(k)] = true;
+                            const finder::Box& b = note.ours[static_cast<size_t>(k)];
+                            if (sure(b)) {
+                                g.right_score = b.p_right;  // the guess's side, for Meta's tracking model
+                                hn.assisted = true;
+                            }
+                        }
+                        note.hands.push_back(hn);  // every guess, as in shadow, so the counts compare
+                    }
+                    // A box over a hand this camera already follows isn't a new hand.
+                    for (const Track& t : cam.tracks)
+                        if (t.active) {
+                            int k = finder::TrolliFinder::match(note.ours, t.rect.cx, t.rect.cy);
+                            if (k >= 0) covered[static_cast<size_t>(k)] = true;
+                        }
+                    const auto& turns = cam.feed.turns_deg;
+                    float deg = turns.empty() ? 0 : turns[cam.turn % turns.size()];
+                    // At most one box of ours per search becomes a find (best first: decode sorts by score), so a
+                    // steady false box costs one landmark run per search, not up to four.
+                    // Only a box this camera's previous search also had, and not a still spot (Gate).
+                    for (size_t k = 0, added = 0; k < note.ours.size() && added < 1; ++k) {
+                        if (covered[k]) continue;
+                        if (trolli_->need_seen() && !(note.gate[k] & finder::kSeen)) continue;
+                        if (note.gate[k] & finder::kStill) continue;
+                        ++added;
+                        const finder::Box& b = note.ours[k];
+                        float crop = std::clamp(trolli_->size_scale() * b.long_side(), 16.0f,
+                                                static_cast<float>(std::max(img.width, img.height)));
+                        finds.push_back({b.cx(), b.cy(), crop, deg * 0.01745329f});
+                        hint.push_back(sure(b) ? b.p_right : -1.0f);
+                        extra.push_back(true);
+                    }
+                }
+            }
+            for (Track& t : cam.tracks) t.fresh = false;
             cam.turn = (cam.turn + 1) % 4;
             ++cam.detect_runs;
-            for (const HandRect& r : finds) {
+            for (size_t fi = 0; fi < finds.size(); ++fi) {
+                const HandRect& r = finds[fi];
                 Track* slot = !cam.tracks[0].active ? &cam.tracks[0] : (!cam.tracks[1].active ? &cam.tracks[1] : nullptr);
                 if (!slot) break;
                 bool known = false;  // already followed?
@@ -521,7 +612,10 @@ private:
                     if (t.active && std::hypot(t.rect.cx - r.cx, t.rect.cy - r.cy) < 0.5f * std::max(t.rect.size, r.size) * 0.5f)
                         known = true;
                 if (known) continue;
-                if (remembered_false(cam, r)) continue;
+                if (remembered_false(cam, r)) {
+                    if (fmode != finder::Mode::Off) note.tries.push_back({r.cx, r.cy, r.size, extra[fi], -1.0f, -1});
+                    continue;
+                }
                 HandLandmarks lm = cam.models.landmarks(img, r);
                 cam.landmark_ms += cam.models.slot_ms[0];
                 ++cam.landmark_runs;
@@ -531,13 +625,42 @@ private:
                     cam.landmark_ms += cam.models.slot_ms[0];
                     ++cam.landmark_runs;
                 }
-                if (!lm.valid || lm.presence < min_presence_) {
+                const bool ok = !(!lm.valid || lm.presence < min_presence_);  // the old test exactly (NaN included)
+                if (fmode != finder::Mode::Off)
+                    note.tries.push_back({r.cx, r.cy, r.size, extra[fi], lm.valid && std::isfinite(lm.presence) ? lm.presence : -1.0f,
+                                          ok ? 1 : 0});
+                if (!ok) {
                     remember_false(cam, r);
                     continue;
                 }
                 slot->active = true;
                 slot->lm = lm;
+                slot->fresh = true;
+                slot->assisted = hint[fi] >= 0;
+                slot->from_ours = extra[fi];
+                slot->mp_right = lm.right_score;
+                if (hint[fi] >= 0) slot->lm.right_score = hint[fi];  // assist: our left/right instead of MediaPipe's
                 slot->rect = rect_from_landmarks(lm);
+            }
+            if (fmode == finder::Mode::Shadow) {
+                for (const HandLandmarks& g : guesses) {
+                    float x = 0, y = 0;
+                    for (int j = 0; j < kLandmarks; ++j) x += g.px[2 * j], y += g.px[2 * j + 1];
+                    x /= kLandmarks, y /= kLandmarks;
+                    note.hands.push_back({x, y, g.right_score, g.presence, true,
+                                          finder::TrolliFinder::match(note.ours, x, y), false, false});
+                }
+            }
+            if (fmode != finder::Mode::Off) {
+                for (const Track& t : cam.tracks) {
+                    if (!t.active) continue;
+                    // MediaPipe's own side (before assist replaced it), so the log compares the two detectors.
+                    finder::SearchNote::Hand hn{t.rect.cx, t.rect.cy, t.fresh ? t.mp_right : t.lm.right_score, t.lm.presence, t.fresh, -1,
+                                                t.fresh && t.assisted, t.fresh && t.from_ours};
+                    hn.ours = finder::TrolliFinder::match(note.ours, t.rect.cx, t.rect.cy);
+                    note.hands.push_back(hn);
+                }
+                trolli_->note(note);
             }
         }
         for (const Track& t : cam.tracks)
@@ -582,6 +705,10 @@ private:
             }
             std::printf("fht-trackerd: mediapipe:%s |%s\n", line.c_str(), hands.empty() ? " no hands" : hands.c_str());
             std::fflush(stdout);
+            if (trolli_) {
+                std::string s = trolli_->summary();
+                if (!s.empty()) std::fprintf(stderr, "fht-trackerd: %s\n", s.c_str());
+            }
             last_log_ = now;
         }
         if (!debug_dir_.empty() && std::chrono::duration<double>(now - last_debug_).count() > debug_every_s_) {
@@ -626,6 +753,7 @@ private:
 
     CameraRig visibility_;
     std::vector<std::unique_ptr<Cam>> cams_;
+    std::unique_ptr<finder::TrolliFinder> trolli_;
     std::vector<Hand3D> last_hands_;
     float min_palm_ = 0.25f, min_presence_ = 0.5f, keep_presence_ = 0.4f, min_meta_ = 0.6f;
     bool meta_only_ = false, meta_direct_ = false;

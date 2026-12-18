@@ -51,6 +51,7 @@ jobs:
           mkdir -p render/storyboard
           VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) \
             build/ghost_storyboard tests/handview/storyboard_sample.json render/storyboard
+          python3 -m pip install --quiet pillow
           python3 tests/handview/storyboard_sheet.py tests/handview/storyboard_sample.json render/storyboard render/storyboard
       - uses: actions/upload-artifact@v4
         if: always()

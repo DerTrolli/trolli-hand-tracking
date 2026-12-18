@@ -55,16 +55,36 @@ void HandProcessor::configure(const Config& c) {
     value_max_unclicked_ = static_cast<float>(c.get_double("pinch_value_max_unclicked", value_max_unclicked_));
 }
 
+HandFrame HandProcessor::look_ahead(const HandState& hand, const Pose& head, const Pose& measured_aim) const {
+    HandFrame frame;
+    frame.hand = hand;
+    frame.hand.side = side_;
+    // Click stabilization depends on measured input. For other frames, sample
+    // only the pointer filter and leave its live state unchanged.
+    if (pin_.stabilizing()) frame.aim = measured_aim;
+    else {
+        AimRay aim = aim_;
+        frame.aim = aim.update(hand, head);
+    }
+    return frame;
+}
+
 HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
     notes.clear();
     HandFrame f;
     f.hand = in;
     f.hand.side = side_;
     static constexpr Joint kTips[4] = {Joint::IndexTip, Joint::MiddleTip, Joint::RingTip, Joint::LittleTip};
-    if (!in.tracked) {
+    if (!in.tracked || in.pose_only) {
+        // Keep the pointer filter on the live hand. Treat gesture state as
+        // released, so a less certain finger shape cannot start a click.
+        if (in.tracked) f.aim = aim_.update(f.hand, head);
+        f.hand.tracked = false;
         index_.update(f.hand);
         for (int i = 0; i < 4; ++i) meta_[i].update(f.hand, kTips[i]);
-        aim_.reset();
+        f.hand.tracked = in.tracked;
+        palm_pinch_ = false;
+        if (!in.tracked) aim_.reset();
         pin_.reset();
         prev_buttons_ = prev_gestures_ = 0;
         // A palm turned towards you is often hidden for a moment as unsure (UmeTrack's own model especially); keep

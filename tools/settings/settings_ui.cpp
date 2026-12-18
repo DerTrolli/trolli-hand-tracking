@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/active_model.h"
+#include "common/fast_hands.h"
 #include "conf_file.h"
 
 namespace fht::settings {
@@ -84,45 +85,6 @@ const char* const kColors[][2] = {{"8CC7FF", "Pale blue"}, {"4FE0C8", "Mint"}, {
                                    {"F4F4F8", "White"},     {"FFB35C", "Amber"}, {"A78BFA", "Violet"},
                                    {"303132", "Gray"}};
 
-// Fast hands as XRService's settings file has it (1.1.x switched it there): "off", or the rate its camera mode gives
-// ("45", "60", "90"; another mode number: "mode N"). Only captureSessionSettings.trackingCameras is looked at.
-std::string read_fast_hands_xrs(const std::string& path) {
-    if (path.empty()) return "off";
-    FILE* f = std::fopen(path.c_str(), "r");
-    if (!f) return "off";
-    std::string j;
-    char buf[4096];
-    for (size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;) j.append(buf, n);
-    std::fclose(f);
-    size_t at = j.find("\"trackingCameras\"");
-    if (at == std::string::npos) return "off";
-    size_t open = j.find('{', at), close = open == std::string::npos ? open : j.find('}', open);
-    if (close == std::string::npos) return "off";
-    std::string t = j.substr(open, close - open);
-    auto num = [&](const char* key) -> int {
-        size_t k = t.find(std::string("\"") + key + "\"");
-        if (k == std::string::npos) return -1;
-        size_t c = t.find(':', k);
-        return c == std::string::npos ? -1 : std::atoi(t.c_str() + c + 1);
-    };
-    if (num("streamingMode") != 0) return "off";
-    int m = num("slamFrameFPSMode");
-    return m == 2 ? "45" : m == 3 ? "60" : m == 4 ? "90" : "mode " + std::to_string(m);
-}
-
-// Fast hands choice in config_dir/fast_hands. Fall back to older XRService settings if absent.
-std::string read_fast_hands(const std::string& config_dir, const std::string& xrs) {
-    if (FILE* f = std::fopen((fs::path(config_dir) / "fast_hands").c_str(), "r")) {
-        char buf[16] = {};
-        size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-        std::fclose(f);
-        std::string v(buf, n);
-        while (!v.empty() && (v.back() == '\n' || v.back() == ' ' || v.back() == '\r')) v.pop_back();
-        if (v == "off" || v == "60" || v == "90" || v == "auto") return v;
-    }
-    return read_fast_hands_xrs(xrs);
-}
-
 // Settings the tracker only reads when it starts: changed together, written by Apply (which restarts it).
 bool needs_restart(const std::string& key) { return key == "backend" || key == "umetrack_emm"; }
 
@@ -138,7 +100,7 @@ struct Page::Impl {
     int running = -1;
     std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
     bool in_update = false, changed = true;
-    std::string fast;  // fast hands now: off | auto | 60 | 90 (45: older XRService setting)
+    std::string fast;  // tracking frequency now: off | auto | 60 | 90 (45: left by 1.1.x in XRService's file)
     Rml::ElementDocument* doc = nullptr;
     Rml::DataModelHandle model;
 
@@ -238,32 +200,37 @@ struct Page::Impl {
                                               : "Off: no hands until it's back on",
                                       enabled));
                 std::string b = backend_choice();
-                Row m = choice("backend", "Tracking models", "Auto: Meta's if installed, else UmeTrack", b,
-                               {{"auto", "Auto"}, {"meta", "Meta's"}, {"umetrack", "UmeTrack"}, {"mediapipe", "MediaPipe"}});
+                Row m = choice("backend", "Tracking models", "Auto will pick the best model available, in order: Meta, UmeTrack, MediaPipe.", b,
+                               {{"auto", "Auto"}, {"meta", "Meta’s"}, {"umetrack", "UmeTrack"}, {"mediapipe", "MediaPipe"}});
                 for (Opt& o : m.options) {
                     if (o.id == "meta") o.off = !have_meta();
                     if (o.id == "umetrack") o.off = !have_umetrack();
                 }
                 m.pending = pending.count("backend") != 0;
-                if (m.options[1].off) m.note = "Meta's models aren't installed (the installer builds them)";
+                if (m.options[1].off) m.note = "Meta’s models are missing. Run the installer again to build them.";
+                if (m.options[2].off) {
+                    if (!m.note.empty()) m.note += " ";
+                    m.note += "UmeTrack’s models are missing. Run the installer again to install them.";
+                }
                 if (std::none_of(m.options.begin(), m.options.end(), [](const Opt& o) { return o.on; }))
                     m.note = "handtracking.conf has backend = " + b + " (a test setting): pick one to change it";
                 rows.push_back(m);
-                Row e = toggle("umetrack_emm", "Motion look-ahead", "Hands about 35 ms sooner. Only works if Meta's models exist",
+                Row e = toggle("umetrack_emm", "Motion look-ahead", "Reduces latency by predicting motion with another model.",
                                flag(File::Tracker, "umetrack_emm", false));
                 e.off = !have("emm_v1_q.onnx");
-                if (e.off) e.hint = "Needs Meta's motion model (the installer's optional second firmware)";
+                if (e.off) e.note = "This requires Meta's motion model. Select the optional second firmware in the installer.";
                 e.pending = pending.count("umetrack_emm") != 0;
                 rows.push_back(e);
-                // Fast hands: more camera frames for the hands, switched live through camtap (fast_hands.sh). 60 keeps
+                // Tracking frequency: more camera frames for the hands, switched live through camtap (fast_hands.sh). 60 keeps
                 // the controllers (XRService's controller mode at that rate); 90 turns them off for the most hand
                 // frames. 45 was dropped: controller mode ignores it. One description whatever it's set to (a user who read it while off didn't know why their
                 // controllers stopped tracking at 90, 2026-12-09).
                 std::string fh = pending.count("fast_hands") ? pending["fast_hands"] : fast;
-                Row f = choice("fast_hands", "Fast hands",
-                               "Auto uses 60 Hz while both hands track. 90 Hz turns controllers off",
+                Row f = choice("fast_hands", "Tracking frequency",
+                               "Auto uses 60 Hz while both hands are tracked. The higher this is, the more power is "
+                               "consumed. 90 Hz disables controller tracking.",
                                fh == "45" ? std::string("off") : fh,
-                               {{"off", "Off"}, {"auto", "Auto 60 Hz"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
+                               {{"off", "Default"}, {"auto", "Auto 60 Hz"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
                 f.pending = pending.count("fast_hands") != 0;
                 if (!paths.xrservice_settings.empty() && !hooks.fast_hands) f.off = true;
                 if (fh.rfind("mode ", 0) == 0) f.note = "XRService's settings have camera " + fh + " (set by hand)";
@@ -291,7 +258,7 @@ struct Page::Impl {
                 rows.push_back(look);
                 rows.push_back(c);
                 std::string col = lower(value(File::Driver, "hand_color", "auto"));
-                Row s{"hand_color", "Color", "Auto: the look's own", "swatches"};
+                Row s{"hand_color", "Model tint", "Auto: the look's own", "swatches"};
                 s.options.push_back({"auto", "Auto", "", col == "auto"});
                 for (auto& k : kColors) {
                     std::string id = k[0];
@@ -303,34 +270,45 @@ struct Page::Impl {
                 if (std::none_of(s.options.begin(), s.options.end(), [](const Opt& o) { return o.on; }))
                     s.note = "driver.txt has hand_color = " + value(File::Driver, "hand_color", "");
                 rows.push_back(s);
-                rows.push_back(choice("hand_model_when", "When it shows", "Auto: in the dashboard, and when no game runs",
+                rows.push_back(choice("hand_model_when", "Visibility", "",
                                       word(File::Driver, "hand_model_when", "auto"),
-                                      {{"auto", "Auto"}, {"dashboard", "Dashboard"}, {"always", "Always"}}));
-                rows.push_back(toggle("debug_skeleton", "Debug skeleton", "Tracked joints and the SteamVR skeleton, over the hand",
+                                      {{"auto", "Dashboard & No App"}, {"dashboard", "Dashboard Only"}, {"always", "Always"}}));
+                rows.push_back(toggle("debug_skeleton", "Debug skeleton", "Overlays tracked joints + the SteamVR skeleton.",
                                       flag(File::Driver, "debug_skeleton", false)));
             } else {
-                rows.push_back(toggle("dashboard_gesture", "Dashboard gesture", "Palm towards you, then pinch",
-                                      flag(File::Tracker, "dashboard_gesture", true)));
+                bool dashboard = flag(File::Tracker, "dashboard_gesture", true);
+                bool recenter = flag(File::Tracker, "palm_pinch_recenter", true);
+                // One row for dashboard_gesture (on/off) and dashboard_hand (which hand).
                 std::string dh = word(File::Tracker, "dashboard_hand", "either");
-                rows.push_back(choice("dashboard_hand", "Dashboard hand", "Which hand opens the dashboard",
-                                      dh == "both" ? "either" : dh,  // the tracker reads both as either
-                                      {{"either", "Either"}, {"left", "Left"}, {"right", "Right"}}));
-                rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Both hands' open-palm pinch, held a moment",
+                if (dh == "both") dh = "either";  // the tracker reads both as either
+                rows.push_back(choice("dashboard", "Dashboard gesture",
+                                      recenter ? "Looking at your palm, pinch your thumb and index finger, then release."
+                                               : "Looking at your palm, pinch your thumb and index finger.",
+                                      dashboard ? dh : "off",
+                                      {{"off", "Off"}, {"either", "Either hand"}, {"left", "Left hand"}, {"right", "Right hand"}}));
+                if (dashboard)
+                    rows.push_back(toggle("palm_pinch_recenter", "Recenter gesture",
+                                          "Hold the dashboard gesture until the recenter indicator fills, then release.",
+                                          recenter));
+                rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Hold an open-palm pinch with both hands.",
                                       flag(File::Tracker, "passthrough_pinch", true)));
                 // streaming_hands (driver.txt): Steam Link builds each PC controller once, from what holds that hand
                 // on the Frame, so the Frame's hands and late controllers can't both work while streaming.
                 std::string sh = lower(value(File::Driver, "streaming_hands", "frame"));
-                Row st = choice("streaming_hands", "While streaming to a PC",
-                                sh == "controllers" ? "Controllers can join any time; the Frame's own windows need a controller"
-                                                    : "Hands work in the Frame's own windows; controllers must be on before you stream",
+                Row st = choice("streaming_hands", "While streaming from a PC, prioritize",
+                                sh == "controllers" ? "This option may help some games recognize your controllers consistently. "
+                                                      "But, you may not be able to interact with the dashboard using your hands. "
+                                                      "Hand tracking always works on the PC side."
+                                                    : "This is the default behavior. Turn your controllers on before starting "
+                                                      "SteamVR streaming. Hand tracking always works for both Frame and the PC.",
                                 sh == "controllers" ? "controllers" : "frame", {{"frame", "Hands"}, {"controllers", "Controllers"}});
                 rows.push_back(st);
                 // aim_hand_blend: 0.2 (default) = Meta's ray from the shoulder through the hand, 1 = along the hand.
                 std::string ab = value(File::Tracker, "aim_hand_blend", "0.2");
                 double abv = std::atof(ab.c_str());
                 std::string cur = abv >= 0.99 ? "1" : std::fabs(abv - 0.2) < 0.01 ? "0.2" : "";
-                Row l = choice("aim_hand_blend", "Laser direction", "Shoulder: steady, from your shoulder through the hand",
-                               cur, {{"0.2", "Shoulder"}, {"1", "Hand"}});
+                Row l = choice("aim_hand_blend", "Laser direction", "Shoulders aim through your hand. Hands aim along your hand.",
+                               cur, {{"0.2", "Shoulders"}, {"1", "Hands"}});
                 if (cur.empty()) l.note = "handtracking.conf has aim_hand_blend = " + ab;
                 rows.push_back(l);
             }
@@ -344,7 +322,7 @@ struct Page::Impl {
                                                : "Applying switches the cameras live: head tracking keeps going.")
                          : "Applying restarts hand tracking: your hands drop out for a second or two.";
         chips.clear();
-        // Fast hands rides on the first chip (a chip of its own squeezed the title).
+        // Tracking frequency rides on the first chip (a chip of its own squeezed the title).
         bool fast_on = fast == "45" || fast == "60" || fast == "90";
         chips.push_back({enabled ? (fast == "auto" ? "Tracking on, Auto 60 Hz"
                                                   : fast_on ? "Tracking on, " + fast + " Hz" : "Tracking on") : "Tracking off",
@@ -359,7 +337,8 @@ struct Page::Impl {
         // The model chip shows what the tracker really runs (after any fallback), green for Meta's or UmeTrack,
         // red for MediaPipe alone (much weaker; usually means the other models are missing or didn't start).
         auto name = [](const std::string& m) -> std::string {
-            return m == "meta" ? "Meta's models" : m == "umetrack" ? "UmeTrack" : m == "mediapipe" ? "MediaPipe only" : m;
+            return m == "meta" ? "Meta’s models" : m == "umetrack" ? "UmeTrack" : m == "mediapipe" ? "MediaPipe only"
+                 : "Custom (handtracking.conf)";
         };
         if (running == 1 && !active.empty()) {
             std::string t = "Active model: " + name(active);
@@ -368,7 +347,7 @@ struct Page::Impl {
             if (rank(b) > rank(active)) t += " (fallback)";
             chips.push_back({t, active == "meta" || active == "umetrack" ? 4 : active == "mediapipe" ? 5 : 3});
         } else if (running == 1 && enabled) {
-            chips.push_back({"Active model: starting...", 3});
+            chips.push_back({"Active model: starting…", 3});
         } else {
             chips.push_back({"Chosen model: " + name(b), 3});  // nothing running: what will run
         }
@@ -413,7 +392,8 @@ struct Page::Impl {
             return;
         }
         static const std::map<std::string, bool> kDefaults = {
-            {"umetrack_emm", false}, {"debug_skeleton", false}, {"dashboard_gesture", true}, {"passthrough_pinch", true}};
+            {"umetrack_emm", false}, {"debug_skeleton", false},
+            {"palm_pinch_recenter", true}, {"passthrough_pinch", true}};
         auto it = kDefaults.find(key);
         if (it == kDefaults.end()) return;
         set(key, flag(file_of(key), key, it->second) ? "0" : "1");
@@ -445,6 +425,13 @@ struct Page::Impl {
             else pending.erase("umetrack_model");
             if (backend_now() == id) { pending.erase("backend"); pending.erase("umetrack_model"); rebuild(); return; }
             pending["backend"] = id;
+            rebuild();
+            return;
+        }
+        if (key == "dashboard") {
+            tracker.set("dashboard_gesture", id == "off" ? "0" : "1");
+            if (id != "off") tracker.set("dashboard_hand", id);  // Off keeps the hand for turning it back on
+            save();
             rebuild();
             return;
         }
@@ -615,7 +602,7 @@ void Page::show(const std::string& what) {
     if (what.rfind("tab:", 0) == 0) d->tab = what.substr(4);
     else if (what == "confirm_off") d->confirm_shown = true;
     else if (what == "closable") d->closable = true;  // the Close button, as in the app
-    else if (what.rfind("fast:", 0) == 0) d->fast = what.substr(5);  // previews: as if fast hands ran at this rate
+    else if (what.rfind("fast:", 0) == 0) d->fast = what.substr(5);  // previews: simulate the current tracking frequency
     else if (what.rfind("active:", 0) == 0) {  // previews: as if the tracker ran these models
         d->running = 1;
         d->active = what.substr(7);

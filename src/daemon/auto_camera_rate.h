@@ -4,7 +4,7 @@
 
 namespace fht {
 
-// Fast hands Auto waits for a settled hand state and gives the cameras time
+// Tracking frequency Auto waits for a settled hand state and gives the cameras time
 // to resume after a switch. The caller acknowledges a successfully sent command.
 class AutoCameraRate {
 public:

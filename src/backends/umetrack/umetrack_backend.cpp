@@ -1197,10 +1197,10 @@ private:
         auto open = skel_.skin(zero, wrist);
         pts.insert(pts.end(), neutral.begin(), neutral.end());
         pts.insert(pts.end(), open.begin(), open.end());
-        // Fast hands: aim the crops where the hand will be (constant velocity since the last frame) and widen them,
+        // At higher tracking frequencies, aim the crops along the hand's last velocity and widen them
         // so a quick move doesn't leave the hand outside its crop.
         float speed = 0, focal = 0.95f;
-        if (emm) {  // already aimed by the prediction; still widen for fast hands
+        if (emm) {  // already aimed by the prediction; still widen at higher tracking frequencies
             float speed_now = length(t.vel);
             speed = speed_now;
             focal = 0.95f - 0.2f * std::clamp(speed_now / 1.0f, 0.0f, 1.0f);

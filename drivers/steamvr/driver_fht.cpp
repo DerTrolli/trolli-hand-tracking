@@ -29,6 +29,10 @@
 #include <unistd.h>
 #endif
 
+#ifndef _WIN32
+#include "dashboard_settings.h"
+#endif
+
 #include "common/config.h"
 #include "common/pacing.h"
 #include "common/udp.h"
@@ -837,7 +841,7 @@ public:
         interp_buf_.push_back({ts, now, hs, aim});
         // Keep the frames by time, not count: at 90 a second four frames are only ~33 ms, less than a stream's
         // lateness allowance over Wi-Fi, so the shown time fell before the oldest frame and the hand stuck and
-        // jumped (Minty, 2026-12-07: juddery and bouncy over Steam Link with fast hands).
+        // jumped (Minty, 2026-12-07: juddery and bouncy over Steam Link at higher tracking frequencies).
         while (interp_buf_.size() > 3 && (interp_buf_.size() > 48 || interp_buf_.back().ts - interp_buf_[1].ts > kInterpKeepNs))
             interp_buf_.pop_front();
         ease_start_ = std::chrono::steady_clock::now();  // for the motion log's phase bins
@@ -1370,6 +1374,7 @@ public:
         VR_INIT_SERVER_DRIVER_CONTEXT(ctx);
         load_settings(true);
         if (!enabled_) {
+            start_dashboard_settings();
             log("disabled in %s", settings_path().string().c_str());
             return vr::VRInitError_None;
         }
@@ -1394,6 +1399,7 @@ public:
             vr::VRServerDriverHost()->TrackedDeviceAdded(hands_[s]->serial(), vr::TrackedDeviceClass_Controller, dev);
         }
         apply_hand_settings();
+        start_dashboard_settings();
         running_ = true;
         rx_ = std::thread([this] { receive_loop(); });
         log("listening on UDP %u", static_cast<unsigned>(port_));
@@ -1402,6 +1408,10 @@ public:
 
     void Cleanup() override {
 #ifndef _WIN32
+        if (dashboard_settings_.joinable()) {
+            dashboard_settings_worker_.stop();
+            dashboard_settings_.join();
+        }
         if (handview_pid_ > 0) kill(handview_pid_, SIGTERM);  // it also quits by itself when SteamVR does
 #endif
         running_ = false;
@@ -1416,6 +1426,7 @@ public:
     void LeaveStandby() override {}
 
     void RunFrame() override {
+        if (running_ || dashboard_settings_active()) poll_dashboard();
         if (!running_) return;
         auto now = std::chrono::steady_clock::now();
         if (last_run_ != std::chrono::steady_clock::time_point{})
@@ -1439,17 +1450,6 @@ public:
             }
             manage_handview(now);
         }
-        // The dashboard opening and closing (the laser's pose is used while it's open; see device_pose).
-        for (vr::VREvent_t ev; vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev));) {
-            if (ev.eventType == vr::VREvent_DashboardActivated || ev.eventType == vr::VREvent_DashboardDeactivated) {
-                bool open = ev.eventType == vr::VREvent_DashboardActivated;
-                log("dashboard %s", open ? "opened" : "closed");
-                ev_dash_ = open;
-                for (auto& h : hands_)
-                    if (h) h->set_dashboard(open);
-            }
-        }
-        poll_shown(now);
         wire::Packet pkt, ahead;
         std::deque<wire::Packet> backlog;
         bool fresh, have_ahead;
@@ -2119,6 +2119,62 @@ private:
     bool handview_missing_logged_ = false;
 
     Config cfg_;
+    bool dashboard_settings_active() const {
+#ifndef _WIN32
+        return dashboard_settings_.joinable();
+#else
+        return false;
+#endif
+    }
+
+    void poll_dashboard() {
+        bool settings_changed = false;
+        for (vr::VREvent_t ev; vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev));) {
+            if (ev.eventType == vr::VREvent_DashboardActivated || ev.eventType == vr::VREvent_DashboardDeactivated) {
+                bool open = ev.eventType == vr::VREvent_DashboardActivated;
+                log("dashboard %s", open ? "opened" : "closed");
+                dashboard_event_open_ = open;
+                for (auto& h : hands_)
+                    if (h) h->set_dashboard(open);
+            } else if (ev.eventType == vr::VREvent_AnyDriverSettingsChanged ||
+                       ev.eventType == vr::VREvent_OtherSectionSettingChanged) {
+                settings_changed = true;
+            }
+        }
+        poll_shown(std::chrono::steady_clock::now());
+#ifndef _WIN32
+        if (dashboard_settings_active()) {
+            // fht_handview queries IVROverlay::IsDashboardVisible using the OpenVR client API.
+            const bool visible = st_known_ ? st_dash_ : dashboard_event_open_;
+            if (visible != settings_dashboard_open_ || settings_changed) {
+                settings_dashboard_open_ = visible;
+                dashboard_settings_worker_.update(visible, settings_changed);
+            }
+        }
+#endif
+    }
+
+    void start_dashboard_settings() {
+#ifndef _WIN32
+        if (on_frame_) {
+            settings_dashboard_open_ = false;
+            dashboard_event_open_ = false;
+            dashboard_settings_ = std::thread([this] {
+                dashboard_settings_worker_.run(settings_path());
+            });
+            return;
+        }
+#endif
+        auto* settings = vr::VRSettings();
+        if (settings->GetBool("driver_fht", "frame_settings"))
+            settings->SetBool("driver_fht", "frame_settings", false);
+    }
+
+#ifndef _WIN32
+    DashboardSettingsWorker dashboard_settings_worker_;
+    std::thread dashboard_settings_;
+    bool settings_dashboard_open_ = false;
+#endif
     bool on_frame_ = kBuiltForFrame;  // see kBuiltForFrame (runs_on in driver.txt)
     bool enabled_ = true;
     uint16_t port_ = wire::kDefaultPort;
@@ -2201,7 +2257,7 @@ private:
     }
     bool controllers_with_hands_ = true, yielding_[2] = {false, false}, own_held_[2] = {false, false};
     bool no_data_ = false, streaming_controllers_first_ = true;
-    bool ev_dash_ = true, st_known_ = false, st_dash_ = false;
+    bool dashboard_event_open_ = false, st_known_ = false, st_dash_ = false;
     int stream_state_[2] = {0, 0};
     int no_data_release_ms_ = 3000, handover_settle_ms_ = 500, stream_start_ms_ = 5000;
     bool stream_on_ = false;

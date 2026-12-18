@@ -14,10 +14,13 @@
 #include <cstring>
 #include <ctime>
 
+#include "fht_posix_time.h"
+#ifndef _WIN32  // POSIX shared memory: the Frame and Linux only; on Windows these readers just find nothing
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace touch {
 
@@ -83,6 +86,9 @@ public:
 
     // Writer: creates (or reuses) the file. Returns false if it can't (then write() does nothing).
     bool open_writer() {
+#ifdef _WIN32
+        return false;
+#else
         close_map();
         const int fd = ::open(path_, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         if (fd < 0) return false;
@@ -95,6 +101,8 @@ public:
         uint32_t magic = Magic;
         std::memcpy(map_, &magic, 4);
         return true;
+    
+#endif
     }
     void write(const T& v) {
         if (!map_ || !writer_) return;
@@ -135,6 +143,9 @@ public:
 
 private:
     bool try_open_reader() {
+#ifdef _WIN32
+        return false;
+#else
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec == last_try_) return false;
@@ -150,9 +161,13 @@ private:
         ino_ = st.st_ino;
         writer_ = false;
         return true;
+    
+#endif
     }
     void close_map() {
+#ifndef _WIN32
         if (map_) ::munmap(map_, sizeof(T));
+#endif
         map_ = nullptr;
     }
 

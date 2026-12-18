@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "fht_posix_time.h"
 #ifndef _WIN32  // POSIX shared memory: the Frame and Linux only; on Windows these readers just find nothing
 #include <fcntl.h>
 #include <sys/mman.h>

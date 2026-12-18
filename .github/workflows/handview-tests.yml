@@ -39,3 +39,24 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: handview-render-check, path: render/ }
+  frame-build:
+    # The Frame's build (aarch64; glibc 2.35 is older than the Frame's, so it runs there).
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ ninja-build file
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFHT_BUILD_STEAMVR_DRIVER=ON \
+            -DFHT_BUILD_SETTINGS=OFF -DFHT_BUILD_TESTS=OFF
+          cmake --build build --target fht_handview
+      - name: Package
+        run: |
+          mkdir -p dist && cp build/fht_handview dist/
+          git rev-parse --short HEAD > dist/REV
+          (cd dist && sha256sum fht_handview > fht_handview.sha256)
+          file dist/fht_handview
+          ldd dist/fht_handview
+      - uses: actions/upload-artifact@v4
+        with: { name: fht_handview-frame, path: dist/ }

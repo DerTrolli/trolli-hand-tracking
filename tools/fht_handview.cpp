@@ -1331,6 +1331,7 @@ int main(int argc, char** argv) {
     Clock::time_point dev_lookup{};
     Pose drawn_dev[2];       // the hand's device pose (this frame's prediction) when its picture was drawn
     Quad drawn_quad[2]{};    // where that picture's quad was
+    vr::TrackedDeviceIndex_t attached[2] = {vr::k_unTrackedDeviceIndexInvalid, vr::k_unTrackedDeviceIndexInvalid};
     std::vector<vr::TrackedDevicePose_t> poses(vr::k_unMaxTrackedDeviceCount);
     Vec3 drawn_eyes[2][2] = {};
     Clock::time_point got[2] = {};
@@ -1522,11 +1523,14 @@ int main(int argc, char** argv) {
                 if (joint_move(cur[s], moved(drawn[s], since)) < 0.0007f &&
                     distance(transform(back, eyes[0]), drawn_eyes[s][0]) < 0.003f &&
                     distance(transform(back, eyes[1]), drawn_eyes[s][1]) < 0.003f) {
-                    const Quad& d = drawn_quad[s];
-                    Quad q{transform(since, d.c), rotate(since.orientation, d.x), rotate(since.orientation, d.y),
-                           rotate(since.orientation, d.z), d.width};
-                    vr::HmdMatrix34_t m = to_hmd(q);
-                    vr::VROverlay()->SetOverlayTransformAbsolute(ov[s], vr::TrackingUniverseRawAndUncalibrated, &m);
+                    // Attached to the hand's device, SteamVR already moves the picture with it every frame.
+                    if (attached[s] == vr::k_unTrackedDeviceIndexInvalid) {
+                        const Quad& d = drawn_quad[s];
+                        Quad q{transform(since, d.c), rotate(since.orientation, d.x), rotate(since.orientation, d.y),
+                               rotate(since.orientation, d.z), d.width};
+                        vr::HmdMatrix34_t m = to_hmd(q);
+                        vr::VROverlay()->SetOverlayTransformAbsolute(ov[s], vr::TrackingUniverseRawAndUncalibrated, &m);
+                    }
                     continue;
                 }
             }
@@ -1634,8 +1638,21 @@ int main(int argc, char** argv) {
             vt.m_nFormat = kColor;
             vt.m_nSampleCount = 1;
             vr::Texture_t tex{&vt, vr::TextureType_Vulkan, vr::ColorSpace_Gamma};
-            vr::HmdMatrix34_t m = to_hmd(q);
-            vr::VROverlay()->SetOverlayTransformAbsolute(ov[s], vr::TrackingUniverseRawAndUncalibrated, &m);
+            // Placed relative to the hand's device where SteamVR tracks it: the compositor then carries the picture
+            // with the device's pose for each frame it shows, with no call from here until the next redraw. Placing it
+            // ourselves on every display frame instead cost about a watt at 144 Hz. Without a device: placed absolute.
+            if (carried) {
+                const Pose to_dev = inverse(now_dev);
+                Quad rel{transform(to_dev, q.c), rotate(to_dev.orientation, q.x), rotate(to_dev.orientation, q.y),
+                         rotate(to_dev.orientation, q.z), q.width};
+                vr::HmdMatrix34_t m = to_hmd(rel);
+                vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(ov[s], di, &m);
+                attached[s] = di;
+            } else {
+                vr::HmdMatrix34_t m = to_hmd(q);
+                vr::VROverlay()->SetOverlayTransformAbsolute(ov[s], vr::TrackingUniverseRawAndUncalibrated, &m);
+                attached[s] = vr::k_unTrackedDeviceIndexInvalid;
+            }
             vr::VROverlay()->SetOverlayTexture(ov[s], &tex);
             if (!shown[s]) {
                 set_alpha(s, alpha[s]);

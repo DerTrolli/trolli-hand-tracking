@@ -28,6 +28,7 @@ jobs:
           build/test_gaze_hit build/hit
           build/test_lesson
           for t in tests/touch/test_*.cpp; do
+            [ -e "$t" ] || continue   # the touch tests arrive with the touch PR
             g++ -std=c++17 -O1 -Wall -Idrivers/steamvr -Itests/touch $t -o build/$(basename $t .cpp)
             build/$(basename $t .cpp)
           done

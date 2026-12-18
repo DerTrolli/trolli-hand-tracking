@@ -124,6 +124,13 @@ struct DashboardSettings {
     float palm_angle_deg = 35;
     float min_openness = 0.7f;
     int hold_ms = 0;  // instant: a quick palm pinch counts
+    // The palm must have faced you this long before the pinch starts (a deliberate turn, then a pinch). A pinch that
+    // starts the moment the palm "turns" is usually the tracker flipping a hand whose back faces you.
+    int arm_ms = 300;
+    // A palm that turns more than flip_deg between two frames (under 100 ms apart) is the tracker flipping palm and
+    // back, not a real turn: no arming for flip_block_ms after it. 0 = off.
+    float flip_deg = 100;
+    int flip_block_ms = 700;
     static DashboardSettings from(const Config& c);
 };
 
@@ -133,7 +140,7 @@ class DashboardGesture {
 public:
     explicit DashboardGesture(DashboardSettings s = {}) : s_(s) {}
     void set_settings(DashboardSettings s) { s_ = s; }
-    void reset() { armed_ = false; holding_ = false; fired_ = false; }
+    void reset() { armed_ = false; holding_ = false; fired_ = false; armed_since_ = -1; have_normal_ = false; }
     // Returns true on the frame the dashboard should toggle.
     bool update(const HandState& hand, const Pose& head, const PinchResult& pinch);
     bool armed() const { return armed_; }
@@ -149,6 +156,14 @@ private:
     bool holding_ = false;
     bool fired_ = false;
     int64_t hold_start_ = 0;
+    int64_t armed_since_ = -1;       // when facing + open started (-1 = not armed)
+    int64_t blocked_until_ = 0;      // after a palm flip
+    bool have_normal_ = false;
+    Vec3 last_normal_{};
+    int64_t last_ts_ = 0;
+    int flips_ = 0;
+public:
+    int flips() const { return flips_; }  // palm flips seen (for the log)
 };
 
 struct TwoHandPinchSettings {

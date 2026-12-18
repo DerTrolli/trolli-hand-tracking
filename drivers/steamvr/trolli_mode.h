@@ -13,10 +13,12 @@
 #include <cstring>
 #include <ctime>
 
+#ifndef _WIN32  // POSIX shared memory: the Frame and Linux only; on Windows these readers just find nothing
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace trolli {
 
@@ -32,7 +34,9 @@ public:
     static constexpr uint32_t kMagic = 0x314D5254;  // "TRM1"
 
     ~ModeReader() {
+#ifndef _WIN32
         if (map_) ::munmap(const_cast<unsigned char*>(map_), 16);
+#endif
     }
 
     // The current mode, or Unknown without the file. Cheap: one mapping, a few loads per call;
@@ -60,6 +64,9 @@ public:
 
 private:
     bool try_open() {
+#ifdef _WIN32
+        return false;
+#else
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec == last_try_) return false;
@@ -76,6 +83,8 @@ private:
         if (m == MAP_FAILED) return false;
         map_ = static_cast<const unsigned char*>(m);
         return true;
+    
+#endif
     }
     const unsigned char* map_ = nullptr;
     time_t last_try_ = -1;

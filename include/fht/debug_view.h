@@ -18,7 +18,8 @@ struct HandPacket {
     uint32_t version = kVersion;
     uint8_t side = 0;   // 0 left, 1 right
     uint8_t valid = 0;  // 0: hand not tracked (hide it)
-    uint8_t pad[2] = {0, 0};
+    uint8_t held = 0;   // 1: the driver is holding a lost hand's last pose (lost_hand_hold_ms); fht_handview dims it
+    uint8_t pad = 0;
     int64_t steady_ns = 0;  // sender's steady clock
     // All positions in meters, in the driver's tracking space (SteamVR's raw tracking space: identity
     // world-from-driver), at the moment shown to SteamVR.

@@ -1536,12 +1536,12 @@ private:
         auto out = std::copy(current.begin(), current.end(), pts.begin());
         for (const auto& p : neutral_crop_) *out++ = wrist.apply(p);
         for (const auto& p : open_crop_) *out++ = wrist.apply(p);
-        // Fast hands: aim the crops where the hand will be (constant velocity since the last frame) and widen them,
-        // so a quick move doesn't leave the hand outside its crop.
+        // At higher tracking frequencies, aim the crops where the hand will be (constant velocity since the last frame)
+        // and widen them, so a quick move doesn't leave the hand outside its crop.
         const auto& hint = recovery_[t.right ? 1 : 0];
         const bool recent = hint.ts > 0 && cur_ts_ >= hint.ts && cur_ts_ - hint.ts < 2'000'000'000;
         float focal = t.probe && !recent ? 0.75f : 0.95f;
-        if (emm) {  // already aimed by the prediction; still widen for fast hands
+        if (emm) {  // already aimed by the prediction; still widen at higher tracking frequencies
             focal -= 0.2f * std::min(length(t.vel), 1.0f);
         } else if (!t.seeded && t.pos_ts && cur_ts_ > t.pos_ts) {
             float dt = std::min(static_cast<float>(cur_ts_ - t.pos_ts) * 1e-9f, 0.1f);

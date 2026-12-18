@@ -192,6 +192,10 @@ The rules and the Steam Link handling live in `src/output/controller_handover.h`
 
 ## Hand model and debug skeleton view (2026-11-25, on by default 2026-11-26)
 
+On the Frame, open **SteamVR Settings → UmeFrame → Hand model** to choose the **Hand model**, set **Model tint**,
+or enable **Debug skeleton**. **Visibility** offers **Dashboard & No App** (`auto`), **Dashboard Only**
+(`dashboard`), and **Always** (`always`).
+
 The Frame's driver sends, per hand and update, its tracked joints (after smoothing and interpolation), each SteamVR
 bone's position (device pose x the chained skeleton) and the device pose, to `127.0.0.1:27873`
 (`include/fht/debug_view.h`), while `hand_model` isn't `off` or `debug_skeleton = 1`. It also starts `fht_handview`
@@ -200,7 +204,9 @@ then on the next driver.txt change); its output goes to `bin/fht_handview.log`. 
 (`hand_model`, `hand_color`, `hand_edge_color`, `hand_model_when`, `debug_skeleton`) and follows changes live; command-line
 options override it (to run your own, set `hand_model = off` and `debug_skeleton = 0` first, or the overlays are
 taken). `hand_model_when = auto` (default) shows the hands while the dashboard is open or no game is running (no scene
-app), since games draw their own. It draws on the GPU (Vulkan, 4x MSAA), one overlay per hand at the hand, turned to face you, with a picture
+app), since games draw their own. Hands fade in and out over `hand_model_fade_ms` (150 ms; 0 = off, using SteamVR's
+overlay opacity), and a hand the driver holds (`lost_hand_hold_ms`) dims to `hand_model_hold_opacity` (0.35; 1 = off) over
+the hold, then fades out; games' own hands can't be faded. It draws on the GPU (Vulkan, 4x MSAA), one overlay per hand at the hand, turned to face you, with a picture
 drawn for each eye (SteamVR allows 128 overlays in all, too few for a marker each):
 - `--show hand` (default): a hand model that bends with the fingers. `--look ghost` (default): Ultraleap's
   GenericHand (Apache-2.0, `third_party/ultraleap/`) as a glassy shell, faint inside and brighter towards its outline,

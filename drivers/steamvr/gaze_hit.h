@@ -12,10 +12,12 @@
 #include <cstring>
 #include <ctime>
 
+#ifndef _WIN32  // POSIX shared memory: the Frame and Linux only; on Windows these readers just find nothing
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace gazepinch {
 
@@ -33,7 +35,9 @@ public:
     static constexpr const char* kPath = "/dev/shm/gazepinch-hit";
     explicit HitReader(const char* path = kPath) : path_(path) {}
     ~HitReader() {
+#ifndef _WIN32
         if (map_) ::munmap(const_cast<unsigned char*>(map_), kHitSize);
+#endif
     }
     // Distance to the hit if there is a fresh one (at most max_age_s old).
     bool distance(float& out, double max_age_s = 0.15) {
@@ -64,6 +68,9 @@ public:
 
 private:
     bool try_open() {
+#ifdef _WIN32
+        return false;
+#else
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec == last_try_) return false;
@@ -80,6 +87,8 @@ private:
         if (m == MAP_FAILED) return false;
         map_ = static_cast<const unsigned char*>(m);
         return true;
+    
+#endif
     }
     const char* path_;
     const unsigned char* map_ = nullptr;
@@ -89,6 +98,9 @@ private:
 class HitWriter {
 public:
     bool open(const char* path = HitReader::kPath) {
+#ifdef _WIN32
+        return false;
+#else
         const int fd = ::open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         if (fd < 0) return false;
         if (::ftruncate(fd, kHitSize) != 0) {
@@ -103,9 +115,13 @@ public:
         seq_ &= ~1u;
         std::memcpy(map_, &kHitMagic, 4);
         return true;
+    
+#endif
     }
     ~HitWriter() {
+#ifndef _WIN32
         if (map_) ::munmap(map_, kHitSize);
+#endif
     }
     void write(bool hit, float distance, double t = now_raw()) {
         const uint32_t odd = seq_ + 1, even = seq_ + 2, flags = hit ? 1u : 0u;

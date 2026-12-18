@@ -12,10 +12,12 @@
 #include <cstring>
 #include <ctime>
 
+#ifndef _WIN32  // POSIX shared memory: the Frame and Linux only; on Windows these readers just find nothing
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace gazepinch {
 
@@ -88,6 +90,9 @@ private:
         return s;
     }
     bool try_open() {
+#ifdef _WIN32
+        return false;
+#else
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec == last_try_) return false;
@@ -106,9 +111,13 @@ private:
         ino_ = st.st_ino;
         fstat_ok_ = true;
         return true;
+    
+#endif
     }
     void close_map() {
+#ifndef _WIN32
         if (map_) ::munmap(const_cast<unsigned char*>(map_), kSize);
+#endif
         map_ = nullptr;
         fstat_ok_ = false;
     }
@@ -144,7 +153,9 @@ public:
     static constexpr uint32_t kMagic = 0x314C5A47;  // "GZL1"
 
     ~LessonWriter() {
+#ifndef _WIN32
         if (map_) ::munmap(map_, 32);
+#endif
     }
 
     template <class Q>
@@ -169,6 +180,9 @@ public:
 
 private:
     bool open_map() {
+#ifdef _WIN32
+        return false;
+#else
         const int fd = ::open(kPath, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         if (fd < 0) return false;
         if (::ftruncate(fd, 32) != 0) {
@@ -184,6 +198,8 @@ private:
         const uint32_t magic = kMagic;
         std::memcpy(map_, &magic, 4);
         return true;
+    
+#endif
     }
     unsigned char* map_ = nullptr;
     uint32_t seq_ = 0;

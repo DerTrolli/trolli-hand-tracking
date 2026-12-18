@@ -227,8 +227,8 @@ struct Page::Impl {
                 // controllers stopped tracking at 90, 2026-12-09).
                 std::string fh = pending.count("fast_hands") ? pending["fast_hands"] : fast;
                 Row f = choice("fast_hands", "Tracking frequency",
-                               "Auto uses 60 Hz while both hands are tracked. The higher this is, the more power is "
-                               "consumed. 90 Hz disables controller tracking.",
+                               "Auto: 60 Hz while both hands are tracked. 90 Hz: controllers stop tracking. Higher rates "
+                               "use more battery.",
                                fh == "45" ? std::string("off") : fh,
                                {{"off", "Default"}, {"auto", "Auto 60 Hz"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
                 f.pending = pending.count("fast_hands") != 0;

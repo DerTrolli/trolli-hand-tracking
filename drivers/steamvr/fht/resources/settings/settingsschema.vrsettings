@@ -398,7 +398,7 @@
       },
       {
         "control": "label",
-        "label": "Auto uses 60 Hz while both hands are tracked. The higher this is, the more power is consumed. 90 Hz disables controller tracking.",
+        "label": "Auto: 60 Hz while both hands are tracked. 90 Hz: controllers stop tracking. Higher rates use more battery.",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 0

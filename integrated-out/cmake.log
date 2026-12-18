@@ -1,5 +1,0 @@
--- fht_settings: off (needs FreeType and EGL: apt install libfreetype-dev libegl-dev)
--- model backends: off (no ONNX Runtime in /root/.local/share/frame-hand-tracking/onnxruntime)
--- Configuring done (0.2s)
--- Generating done (0.0s)
--- Build files have been written to: /home/user/trolli-hand-tracking/build-sync

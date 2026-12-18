@@ -88,6 +88,10 @@ if(FHT_BUILD_STEAMVR_DRIVER)
   set(FHT_DRIVER_DIR "${CMAKE_BINARY_DIR}/fht")
 
   add_library(driver_fht SHARED drivers/steamvr/driver_fht.cpp)
+  if(NOT WIN32)
+    target_sources(driver_fht PRIVATE drivers/steamvr/dashboard_settings.cpp tools/settings/conf_file.cpp)
+    target_include_directories(driver_fht PRIVATE "${CMAKE_SOURCE_DIR}")
+  endif()
   target_include_directories(driver_fht PRIVATE "${OPENVR_INCLUDE_DIR}")
   target_link_libraries(driver_fht PRIVATE fht_core)
   set_target_properties(driver_fht PROPERTIES
@@ -102,8 +106,10 @@ if(FHT_BUILD_STEAMVR_DRIVER)
       LIBRARY_OUTPUT_DIRECTORY_${CFG} "${FHT_DRIVER_DIR}/bin/${FHT_PLATFORM}")
   endforeach()
   # Manifest + resources next to the binary: build/fht is a complete driver folder for vrpathreg.
-  add_custom_command(TARGET driver_fht POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/drivers/steamvr/fht" "${FHT_DRIVER_DIR}")
+  add_custom_target(fht_driver_resources
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/drivers/steamvr/fht" "${FHT_DRIVER_DIR}"
+    VERBATIM)
+  add_dependencies(driver_fht fht_driver_resources)
 endif()
 
 # ---- fht_inspect: shows which device holds each hand role (Windows; needs openvr_api)
@@ -231,6 +237,14 @@ if(UNIX AND NOT APPLE)
     src/daemon/media_topology.cpp
     src/backends/backend_factory.cpp)
   target_link_libraries(fht-trackerd PRIVATE fht_core fht_daemon_core pthread)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(FHT_SYSTEMD QUIET IMPORTED_TARGET libsystemd)
+    if(FHT_SYSTEMD_FOUND)
+      target_compile_definitions(fht-trackerd PRIVATE FHT_WITH_SYSTEMD_BUS)
+      target_link_libraries(fht-trackerd PRIVATE PkgConfig::FHT_SYSTEMD)
+    endif()
+  endif()
   target_compile_options(fht-trackerd PRIVATE -Wall -Wextra)
 
   # ---- Model backends: mediapipe, umetrack (need ONNX Runtime; the installer downloads it)

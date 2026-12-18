@@ -405,6 +405,50 @@
         }
       },
       {
+        "name": "/settings/driver_fht/lost_hand_hold_ms",
+        "type": "string",
+        "control": "select",
+        "label": "Lost hand hold",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1
+        },
+        "options": [
+          {
+            "value": "0",
+            "label": "Off"
+          },
+          {
+            "value": "500",
+            "label": "0.5 s"
+          },
+          {
+            "value": "1000",
+            "label": "1 s"
+          },
+          {
+            "value": "2000",
+            "label": "2 s"
+          },
+          {
+            "value": "3000",
+            "label": "3 s"
+          },
+          {
+            "value": "custom",
+            "label": "Custom (driver.txt)"
+          }
+        ]
+      },
+      {
+        "control": "label",
+        "label": "Keep the last pose still while releasing all controls.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 1
+        }
+      },
+      {
         "name": "/settings/driver_fht/hand_model_when",
         "type": "string",
         "control": "select",

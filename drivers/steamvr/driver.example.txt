@@ -127,6 +127,9 @@ meta_filter_preset = vr
 aim_filter = meta_pointer
 aim_min_cutoff_hz = 1.0
 aim_beta = 1.5
+# Keep the last visible pose fixed in the room while tracking is lost. Buttons release immediately.
+# 0 disables the hold. Set to 2000 for two seconds. Range 0 to 3000 ms, applies live.
+lost_hand_hold_ms = 0
 
 # --- Motion -----------------------------------------------------------------------------------------------------------
 # The hand is shown a fixed time behind the cameras, blended between the two camera frames around that moment, so it
@@ -255,6 +258,12 @@ hand_color = auto
 hand_edge_color = auto
 # auto = while the dashboard is open or no game is running (games draw their own hands); dashboard; always.
 hand_model_when = auto
+# Hands fade in when they appear and out when they're lost, over this many ms (0 = they pop in and out). 0-1000,
+# applies live.
+hand_model_fade_ms = 150
+# With lost_hand_hold_ms on, a held hand dims to this opacity by the end of the hold (0-1; 1 = no dimming), then fades
+# out. Only the hand drawn here: games draw their own hands, and those stay as they are while held.
+hand_model_hold_opacity = 0.35
 # How the hand follows yours. auto: hands rigged to Valve's hand skeleton (glove, The Lab's) follow the skeleton games
 # get, as games draw them (the mesh keeps its proportions; set the skeleton fit below to match the PC's driver.txt);
 # other hands are fitted to the tracked joints (stretched to your bones). skeleton | joints: one way for all.

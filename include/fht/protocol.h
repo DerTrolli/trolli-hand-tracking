@@ -17,6 +17,11 @@ constexpr uint16_t kCompactVersion = 3;
 constexpr uint16_t kDefaultPort = 27870;
 constexpr int kHandJoints = 26;
 
+inline bool sequence_after(uint32_t received, uint32_t previous) {
+    uint32_t advance = received - previous;
+    return advance != 0 && advance < (1u << 31);
+}
+
 enum Buttons : uint8_t {
     kIndexPinch = 1 << 0,
     kMiddlePinch = 1 << 1,

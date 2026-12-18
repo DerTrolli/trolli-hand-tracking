@@ -40,6 +40,7 @@
 #include "gestures/angular_velocity.h"
 #include "output/room_view_gate.h"
 #include "output/controller_handover.h"
+#include "output/short_hand_hold.h"
 #include "output/packet.h"
 #include "output/steamvr_skeleton.h"
 #include "gestures/powered_one_euro.h"
@@ -398,7 +399,7 @@ public:
         ++ingested_;
     }
 
-    void update(const wire::Hand* w, const vr::TrackedDevicePose_t& hmd, int64_t ts, bool yield = false,
+    void update(const wire::Hand* w, const vr::TrackedDevicePose_t& hmd, HandSampleStamp stamp, bool yield = false,
                 const wire::Hand* ahead = nullptr, int64_t ahead_ts = 0) {
         if (id_ == vr::k_unTrackedDeviceIndexInvalid) return;
         auto* in = vr::VRDriverInput();
@@ -408,18 +409,33 @@ public:
         p.qRotation = {1, 0, 0, 0};
         p.deviceIsConnected = true;
 
+        const int64_t ts = stamp.capture_ns;
         bool tracked = !yield && w && w->tracked && hmd.bPoseIsValid;
+        // Lost hand hold (lost_hand_hold_ms): a hand that was tracked a moment ago stays where it was shown, still, for
+        // up to that long, with every control released. Not with a controller in the hand or no headset pose.
+        const auto t = std::chrono::steady_clock::now();
+        const bool eligible = !yield && (!w || !(w->flags & wire::kControllerHeld)) && hmd.bPoseIsValid;
+        const bool hold = eligible && !tracked && short_hold_.allowed(stamp, steady_ns(t), hold_ns_);
+        if (!eligible || (!tracked && !hold)) short_hold_.clear();
+        if (hold && !holding_) {
+            hold_start_ = t;
+            reset_motion();  // the hand comes back fresh, not blended from where it was held
+        } else if (!hold && holding_) {
+            const double ms = std::chrono::duration<double, std::milli>(t - hold_start_).count();
+            if (ms >= 80) log("%s hand hold %.0f ms, %s", serial(), ms, tracked ? "recovered" : "released");
+        }
+        holding_ = hold;
         {
             // Dropout watch: log each gap over 200 ms with why the hand wasn't shown.
-            auto t = std::chrono::steady_clock::now();
+            const bool visible = tracked || hold;
             const char* why = yield ? "controller in this hand" : !w ? "no fresh hand packets" : !w->tracked ? "tracker sent the hand as not tracked"
                                                                         : "headset pose not valid";
-            if (!tracked && was_tracked_) { gap_start_ = t; gap_why_ = why; }
-            if (tracked && !was_tracked_ && gap_start_ != std::chrono::steady_clock::time_point{}) {
+            if (!visible && was_tracked_) { gap_start_ = t; gap_why_ = why; }
+            if (visible && !was_tracked_ && gap_start_ != std::chrono::steady_clock::time_point{}) {
                 double ms = std::chrono::duration<double, std::milli>(t - gap_start_).count();
                 if (ms > 200 && ms < 30000) log("%s dropout watch: hand hidden for %.0f ms (%s)", serial(), ms, gap_why_);
             }
-            was_tracked_ = tracked;
+            was_tracked_ = visible;
         }
         if (tracked) {
             // Place the hand in the room with the head pose at capture time, then smooth it there: smoothing
@@ -627,16 +643,27 @@ public:
             }
             skel_last_ = bones;
             if (debug_view_) send_debug(true, hs, bones, dev);
+            if (eligible && hold_ns_) short_hold_.remember(stamp);
         } else {
-            filters_ready_ = false;
-            aim_meta_ready_ = false;
-            meta_ready_ = false;
-            mot_have_ = false;
-            interp_buf_.clear();
-            // thumb_axis_ is kept: the thumb's bend axis (in the hand's frame) is the same hand's after a loss, and
-            // forgetting it left the glove's thumb turned wrong after every re-find until the thumb bent (Minty).
-            p.poseIsValid = false;
-            p.result = vr::TrackingResult_Running_OutOfRange;
+            if (hold) {
+                // SteamVR keeps the last skeleton and tip components. Keep the device at the pose last shown, with no
+                // motion, so SteamVR doesn't carry it on while the head turns.
+                p = pose_;
+                for (int axis = 0; axis < 3; ++axis) {
+                    p.vecVelocity[axis] = p.vecAcceleration[axis] = 0;
+                    p.vecAngularVelocity[axis] = p.vecAngularAcceleration[axis] = 0;
+                }
+                p.poseTimeOffset = 0;
+                if (debug_view_ && debug_ok_ && debug_was_valid_ && steady_ns(t) - debug_packet_.steady_ns >= 80'000'000) {
+                    debug_packet_.steady_ns = steady_ns(t);
+                    debug_packet_.held = 1;  // fht_handview dims a held hand (hand_model_hold_opacity)
+                    debug_tx_.send(&debug_packet_, sizeof(debug_packet_));
+                }
+            } else {
+                reset_motion();
+                p.poseIsValid = false;
+                p.result = vr::TrackingResult_Running_OutOfRange;
+            }
             for (int i = 0; i < 4; ++i) {
                 send_scalar(pinch_value_[i], 0);
                 send_bool(pinch_click_[i], false);
@@ -649,7 +676,7 @@ public:
             send_bool(ui_primary_, false);
             send_bool(ui_secondary_, false);
             pt_active_ = false;
-            if (debug_view_ && debug_was_valid_) send_debug(false, {}, {}, {});
+            if (!hold && debug_view_ && debug_was_valid_) send_debug(false, {}, {}, {});
             update_gestures(0);
         }
         // Frame controllers hold the same left/right hand roles. SteamVR routes /user/hand/* (dashboard laser,
@@ -766,9 +793,10 @@ public:
     void send_debug(bool valid, const HandState& hs, const std::array<BoneTransform, kSteamVRBoneCount>& bones,
                     const Pose& device) {
         if (!debug_ok_) return;
-        debugview::HandPacket pk;
+        auto& pk = debug_packet_;  // kept: resent (marked held) during a lost hand hold
         pk.side = side_ == Side::Left ? 0 : 1;
         pk.valid = valid ? 1 : 0;
+        pk.held = 0;
         pk.steady_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now().time_since_epoch()).count();
         if (valid) {
@@ -819,6 +847,22 @@ public:
         look_ease_ms_ = ease_ms;
         look_still_ = still_mps;
         look_full_ = std::max(full_mps, still_mps + 0.01f);
+    }
+
+    // After a loss or a hold: the filters and the interpolation start over. thumb_axis_ is kept: the thumb's bend axis
+    // (in the hand's frame) is the same hand's after a loss, and forgetting it left the glove's thumb turned wrong after
+    // every re-find until the thumb bent (Minty).
+    void reset_motion() {
+        filters_ready_ = false;
+        aim_meta_ready_ = false;
+        meta_ready_ = false;
+        mot_have_ = false;
+        interp_buf_.clear();
+    }
+
+    void set_lost_hand_hold(int milliseconds) {
+        hold_ns_ = int64_t(std::clamp(milliseconds, 0, 3000)) * 1'000'000;
+        if (!hold_ns_) short_hold_.clear();
     }
 
     void set_interpolation(float delay_ms, float extrapolate_ms, float velocity, float predict_ms, bool lookahead,
@@ -1193,6 +1237,11 @@ private:
     std::string profile_;  // "plain" or "remapped" (see Activate)
     uint32_t id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::DriverPose_t pose_{};
+    debugview::HandPacket debug_packet_{};
+    ShortHandHold short_hold_;
+    bool holding_ = false;
+    int64_t hold_ns_ = 0;
+    std::chrono::steady_clock::time_point hold_start_{};
     SkeletonFix fix_;
     DeviceMode device_mode_ = DeviceMode::Auto;
     Vec3 index_offset_mm_{0, 0, 0}, index_turn_deg_{0, 0, 0};
@@ -1770,7 +1819,8 @@ public:
             }
         for (int s = 0; s < 2; ++s)
             if (hands_[s])
-                hands_[s]->update(fresh ? &pkt.hands[s] : nullptr, hmd, pkt.timestamp_ns, yield[s],
+                hands_[s]->update(fresh ? &pkt.hands[s] : nullptr, hmd,
+                                  HandSampleStamp{pkt.sequence, pkt.timestamp_ns, steady_ns(received_at), 0}, yield[s],
                                   have_ahead && ahead.hands[s].tracked ? &ahead.hands[s] : nullptr, ahead.timestamp_ns);
     }
 
@@ -1950,6 +2000,7 @@ private:
             hands_[s]->set_max_speed(static_cast<float>(cfg_.get_double("max_hand_speed_mps", mp.max_speed[0])));
             // The hand model (fht_handview, on the Frame) is fed the same way as the debug skeleton view.
             hands_[s]->set_debug_view(cfg_.get_bool("debug_skeleton", false) || hand_model_wanted());
+            hands_[s]->set_lost_hand_hold(cfg_.get_int("lost_hand_hold_ms", 0));
             hands_[s]->set_lookahead_blend(static_cast<float>(cfg_.get_double("interp_lookahead_ease_ms", 30)),
                                            static_cast<float>(cfg_.get_double("interp_lookahead_still_mps", 0.05)),
                                            static_cast<float>(cfg_.get_double("interp_lookahead_full_mps", 0.20)));
@@ -2066,6 +2117,8 @@ private:
         cfg_.get_double("hand_model_finger_width", 100);
         cfg_.get_double("hand_ghost_body", 0.10);
         cfg_.get_double("hand_ghost_edge", 0.85);
+        cfg_.get_int("hand_model_fade_ms", 150);
+        cfg_.get_double("hand_model_hold_opacity", 0.35);
         return on_frame_ && m != "off";
     }
 

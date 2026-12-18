@@ -391,9 +391,19 @@ private:
         select("hand_model", driver, {"ghost", "solid", "capsules", "glove", "off"});
         select("hand_model_when", driver, {"auto", "dashboard", "always"});
         select("streaming_hands", driver, {"frame", "controllers"});
-        select("dashboard_hand", tracker, {"either", "left", "right"});
+        // One "Dashboard gesture" choice for dashboard_gesture (on/off) and dashboard_hand (which hand). Off keeps
+        // the hand for when it's turned back on.
+        it = changes.find("dashboard");
+        if (it != changes.end()) {
+            auto& value = std::get<std::string>(it->second);
+            if (value == "off") {
+                tracker.set("dashboard_gesture", "0");
+            } else if (one_of(value, {"either", "left", "right"})) {
+                tracker.set("dashboard_gesture", "1");
+                tracker.set("dashboard_hand", value);
+            }
+        }
         toggle("debug_skeleton", driver);
-        toggle("dashboard_gesture", tracker);
         toggle("palm_pinch_recenter", tracker);
         toggle("passthrough_pinch", tracker);
 
@@ -516,6 +526,8 @@ private:
                                             : fast_hands_ == "90" ? 4 : 1;
 
         auto hand = lower(tracker_.get_string("dashboard_hand", "either"));
+        hand = hand == "both" ? "either" : choice(hand, {"either", "left", "right"});  // the tracker reads both as either
+        const bool dashboard = tracker_.get_bool("dashboard_gesture", true);
         float blend = static_cast<float>(tracker_.get_double("aim_hand_blend", kShouldersBlend));
         if (!std::isfinite(blend)) blend = kShouldersBlend;
         blend = std::clamp(blend, 0.0f, 1.0f);
@@ -539,9 +551,9 @@ private:
             {"hand_color", custom_color_ ? "custom" : color_choice(disk_color_)},
             {"hand_model_when", choice(lower(driver_.get_string("hand_model_when", "auto")), {"auto", "dashboard", "always"})},
             {"debug_skeleton", driver_.get_bool("debug_skeleton", false)},
-            {"dashboard_gesture", tracker_.get_bool("dashboard_gesture", true)},
+            {"dashboard", dashboard ? hand : std::string("off")},
+            {"dashboard_gesture", dashboard},  // not shown; the recenter rows require it
             {"palm_pinch_recenter", tracker_.get_int("palm_pinch_recenter", 1) != 0},
-            {"dashboard_hand", hand == "both" ? "either" : choice(hand, {"either", "left", "right"})},
             {"passthrough_pinch", tracker_.get_bool("passthrough_pinch", true)},
             {"streaming_hands", choice(lower(driver_.get_string("streaming_hands", "frame")), {"frame", "controllers"})},
             {"laser_direction_preset", preset}, {"aim_hand_blend", slider},

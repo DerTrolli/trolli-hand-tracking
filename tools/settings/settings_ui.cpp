@@ -276,14 +276,14 @@ struct Page::Impl {
             } else {
                 bool dashboard = flag(File::Tracker, "dashboard_gesture", true);
                 bool recenter = flag(File::Tracker, "palm_pinch_recenter", true);
-                rows.push_back(toggle("dashboard_gesture", "Dashboard gesture",
+                // One row for dashboard_gesture (on/off) and dashboard_hand (which hand).
+                std::string dh = word(File::Tracker, "dashboard_hand", "either");
+                if (dh == "both") dh = "either";  // the tracker reads both as either
+                rows.push_back(choice("dashboard", "Dashboard gesture",
                                       recenter ? "Looking at your palm, pinch your thumb and index finger, then release."
                                                : "Looking at your palm, pinch your thumb and index finger.",
-                                      dashboard));
-                std::string dh = word(File::Tracker, "dashboard_hand", "either");
-                rows.push_back(choice("dashboard_hand", "Dashboard hand", "Which hand opens the dashboard",
-                                      dh == "both" ? "either" : dh,  // the tracker reads both as either
-                                      {{"either", "Either"}, {"left", "Left"}, {"right", "Right"}}));
+                                      dashboard ? dh : "off",
+                                      {{"off", "Off"}, {"either", "Either hand"}, {"left", "Left hand"}, {"right", "Right hand"}}));
                 if (dashboard)
                     rows.push_back(toggle("palm_pinch_recenter", "Recenter gesture",
                                           "Hold the dashboard gesture until the recenter indicator fills, then release.",
@@ -294,10 +294,10 @@ struct Page::Impl {
                 // on the Frame, so the Frame's hands and late controllers can't both work while streaming.
                 std::string sh = lower(value(File::Driver, "streaming_hands", "frame"));
                 Row st = choice("streaming_hands", "While streaming from a PC, prioritize",
-                                sh == "controllers" ? "This option may help some games recognise your controllers consistently. "
+                                sh == "controllers" ? "This option may help some games recognize your controllers consistently. "
                                                       "But, you may not be able to interact with the dashboard using your hands. "
                                                       "Hand tracking always works on the PC side."
-                                                    : "This is the default behaviour. Turn your controllers on before starting "
+                                                    : "This is the default behavior. Turn your controllers on before starting "
                                                       "SteamVR streaming. Hand tracking always works for both Frame and the PC.",
                                 sh == "controllers" ? "controllers" : "frame", {{"frame", "Hands"}, {"controllers", "Controllers"}});
                 rows.push_back(st);
@@ -389,7 +389,7 @@ struct Page::Impl {
             return;
         }
         static const std::map<std::string, bool> kDefaults = {
-            {"umetrack_emm", false}, {"debug_skeleton", false}, {"dashboard_gesture", true},
+            {"umetrack_emm", false}, {"debug_skeleton", false},
             {"palm_pinch_recenter", true}, {"passthrough_pinch", true}};
         auto it = kDefaults.find(key);
         if (it == kDefaults.end()) return;
@@ -422,6 +422,13 @@ struct Page::Impl {
             else pending.erase("umetrack_model");
             if (backend_now() == id) { pending.erase("backend"); pending.erase("umetrack_model"); rebuild(); return; }
             pending["backend"] = id;
+            rebuild();
+            return;
+        }
+        if (key == "dashboard") {
+            tracker.set("dashboard_gesture", id == "off" ? "0" : "1");
+            if (id != "off") tracker.set("dashboard_hand", id);  // Off keeps the hand for turning it back on
+            save();
             rebuild();
             return;
         }

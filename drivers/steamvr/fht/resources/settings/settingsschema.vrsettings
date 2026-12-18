@@ -579,36 +579,30 @@
         }
       },
       {
-        "name": "/settings/driver_fht/dashboard_gesture",
-        "type": "bool",
-        "control": "toggle",
-        "label": "Dashboard gesture",
-        "requires": {
-          "/settings/driver_fht/frame_settings": true,
-          "/settings/driver_fht/selected_tab": 2
-        }
-      },
-      {
-        "name": "/settings/driver_fht/dashboard_hand",
+        "name": "/settings/driver_fht/dashboard",
         "type": "string",
         "control": "select",
-        "label": "Dashboard hand",
+        "label": "Dashboard gesture",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 2
         },
         "options": [
           {
+            "value": "off",
+            "label": "Off"
+          },
+          {
             "value": "either",
-            "label": "Either"
+            "label": "Either hand"
           },
           {
             "value": "left",
-            "label": "Left"
+            "label": "Left hand"
           },
           {
             "value": "right",
-            "label": "Right"
+            "label": "Right hand"
           }
         ]
       },
@@ -714,7 +708,7 @@
       },
       {
         "control": "label",
-        "label": "This is the default behaviour.\nTurn your controllers on before starting SteamVR streaming.\nHand tracking always works for both Frame and the PC.",
+        "label": "This is the default behavior.\nTurn your controllers on before starting SteamVR streaming.\nHand tracking always works for both Frame and the PC.",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 2,
@@ -723,7 +717,7 @@
       },
       {
         "control": "label",
-        "label": "This option may help some games recognise your controllers consistently.\nBut, you may not be able to interact with the dashboard using your hands.\nHand tracking always works on the PC side.",
+        "label": "This option may help some games recognize your controllers consistently.\nBut, you may not be able to interact with the dashboard using your hands.\nHand tracking always works on the PC side.",
         "requires": {
           "/settings/driver_fht/frame_settings": true,
           "/settings/driver_fht/selected_tab": 2,

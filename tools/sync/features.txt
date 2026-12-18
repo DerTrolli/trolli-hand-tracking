@@ -4,3 +4,5 @@ claude/project-thread-6y1xwi
 claude/port-0006-guide-hands
 claude/port-0004-menu-pinch
 claude/port-0007-hand-finder
+claude/port-gaze-select
+claude/port-touch

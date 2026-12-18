@@ -1,7 +1,8 @@
 // Offline check of patch 0006 (guide hands) on a software GPU (lavapipe): with hand_model = solid in driver.txt, a
-// packet flagged as a guide (pad & 1) is drawn as the see-through ghost in its side's color (left blue, right
+// packet flagged as a guide (flags & 1) is drawn as the see-through ghost in its side's color (left blue, right
 // orange), a normal packet is still solid gray, and two guide hands in one picture (patch 0005) keep their colors.
 // Writes PNGs to the directory given.
+#include <cstddef>
 #include "hv_harness.h"
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "../third_party/stb/stb_image_write.h"
@@ -28,6 +29,8 @@ static Stats stats(const std::vector<uint8_t>& im, uint32_t w, uint32_t x0, uint
 }
 
 int main(int argc, char** argv) {
+    // The wire: side 8, valid 9, held 10, flags 11 (the recording app writes the guide bits to byte 11).
+    static_assert(offsetof(debugview::HandPacket, flags) == 11 && offsetof(debugview::HandPacket, held) == 10, "guide flag byte");
     const char* out = argc > 1 ? argv[1] : "/tmp/t";
     int fails = 0;
     auto check = [&](bool ok, const char* what) { std::printf("%s %s\n", ok ? "ok  " : "FAIL", what); fails += !ok; };
@@ -100,8 +103,8 @@ int main(int argc, char** argv) {
         Stats sa = stats(again, E, 0, E);
         check(sa.opaque > sa.n * 0.8, "and it draws solid again");
         debugview::HandPacket p = L(false);
-        p.pad = 2;  // other bits are not ours
-        check(!is_guide(p), "only bit 0 of pad is the guide flag");
+        p.flags = 2;  // other bits are not ours
+        check(!is_guide(p), "only bit 0 of flags is the guide flag");
     }
 
     // 2b. Own slots (Dec 18 headset demo: the guide and a tracked right hand took turns per packet): the tracked hand
@@ -125,10 +128,10 @@ int main(int argc, char** argv) {
         check(pick_slot(false, at(0), false, at(0), at(500)) == 0, "nothing ever heard: slot 0 (valid 0, nothing drawn)");
     }
 
-    // 2c. In place (pad bit 1, live position check, Dec 18): outline and marks turn GREEN, thicker; the body keeps
+    // 2c. In place (flags bit 1, live position check, Dec 18): outline and marks turn GREEN, thicker; the body keeps
     // its side's color.
     {
-        auto okp = [&](debugview::HandPacket p) { p.pad |= 2; return p; };
+        auto okp = [&](debugview::HandPacket p) { p.flags |= 2; return p; };
         check(is_guide_ok(okp(L(true))) && !is_guide_ok(L(true)) && !is_guide_ok(okp(L(false))),
               "in place = guide bit and ok bit (a normal hand never is)");
         auto plain = h.draw({L(true)}, quad(0.6f), eyes, st);

@@ -35,7 +35,7 @@ struct Harness {
         debugview::HandPacket hp;
         hp.valid = 1;
         hp.side = static_cast<uint8_t>(s);
-        hp.pad = guide ? 1 : 0;
+        hp.flags = guide ? 1 : 0;
         for (int j = 0; j < 26; ++j) {
             Vec3 d = J[j] - J[1], p = wrist + F * dot(d, f) + A * dot(d, a0) + N * dot(d, n);
             hp.joints[j][0] = p.x, hp.joints[j][1] = p.y, hp.joints[j][2] = p.z;

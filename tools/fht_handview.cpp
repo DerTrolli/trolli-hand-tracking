@@ -4,7 +4,7 @@
 // pictures would overlap (hands folded, palm to palm, fingers interlocked) both hands are drawn into the left overlay
 // with one depth buffer and the right one is hidden: then the hands hide each other as real hands do
 // (hand_model_merge = 0 in driver.txt turns this off).
-// A packet with pad & 1 is a guide hand (an app showing where to hold your hand, not your hand): drawn as the ghost
+// A packet with flags & 1 is a guide hand (an app showing where to hold your hand, not your hand): drawn as the ghost
 // in its own color (hand_guide_color_left / _right), whatever hand_model says, with a ring on the back of the hand and
 // a dot on the palm so the facing reads; it follows hand_model_when like your own hands.
 //
@@ -1261,17 +1261,17 @@ struct Settings {
     float hold_opacity = 0.35f;  // hand_model_hold_opacity: a held lost hand dims to this by the hold's end (1 = no dimming)
     int hold_ms = 0;             // lost_hand_hold_ms: how long the driver holds a lost hand (what the dimming spans)
     bool merge = true;                           // hand_model_merge: both hands in one picture where they meet
-    // Guide hands (a packet with pad & 1): the ghost in the side's color, whatever hand_model is.
+    // Guide hands (a packet with flags & 1): the ghost in the side's color, whatever hand_model is.
     float guide_color[2][3] = {{0.251f, 0.549f, 0.902f}, {1.0f, 0.6f, 0.2f}};  // hand_guide_color_left / _right
     float guide_body = 0.26f, guide_edge = 0.95f;  // hand_guide_body, hand_guide_edge
     float guide_ok[3] = {0.243f, 0.659f, 0.408f};  // hand_guide_color_ok: Trolli Tools GREEN 3EA868
 };
 
 // Whether a packet is a guide hand.
-bool is_guide(const debugview::HandPacket& hp) { return (hp.pad & 1) != 0; }
-// A guide hand that the app says is matched by the real hand (pad bit 1, "in place"): outline and marks turn
+bool is_guide(const debugview::HandPacket& hp) { return (hp.flags & 1) != 0; }
+// A guide hand that the app says is matched by the real hand (flags bit 1, "in place"): outline and marks turn
 // hand_guide_color_ok (Trolli Tools GREEN), the body keeps its side's color so left and right stay readable.
-bool is_guide_ok(const debugview::HandPacket& hp) { return (hp.pad & 3) == 3; }
+bool is_guide_ok(const debugview::HandPacket& hp) { return (hp.flags & 3) == 3; }
 
 // Which slot of a side to draw: the tracked hand (0) while it is live, else the guide (1) while that is live, else the
 // one heard from last (so its valid = 0 hides the hand at once).
@@ -1538,7 +1538,7 @@ int main(int argc, char** argv) {
     bool merged = false;         // both hands in the left overlay
     std::chrono::steady_clock::time_point merged_seen{};  // last time both hands were tracked and merged
     Clock::time_point got[2] = {};
-    // Guide hands (pad & 1) have their own slot per side, so they never replace a tracked hand: per frame the
+    // Guide hands (flags & 1) have their own slot per side, so they never replace a tracked hand: per frame the
     // tracked hand is drawn while it is live (a packet in the last 300 ms, valid), else the guide.
     debugview::HandPacket slot[2][2];  // [side][0 tracked, 1 guide]
     Clock::time_point slot_got[2][2] = {};

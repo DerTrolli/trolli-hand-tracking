@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
                 if (!read_joints(fr.get(s ? "right" : "left"), hp.joints)) continue;
                 hp.valid = 1;
                 hp.side = static_cast<uint8_t>(s);
-                hp.pad = 1;  // a guide hand
+                hp.flags = 1;  // a guide hand
                 hands.push_back(hp);
             }
             std::vector<uint8_t> im = h.draw(hands, q, eyes, st, 0);

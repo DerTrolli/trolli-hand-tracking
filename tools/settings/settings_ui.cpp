@@ -86,7 +86,7 @@ const char* const kColors[][2] = {{"8CC7FF", "Pale blue"}, {"4FE0C8", "Mint"}, {
                                    {"303132", "Gray"}};
 
 // Settings the tracker only reads when it starts: changed together, written by Apply (which restarts it).
-bool needs_restart(const std::string& key) { return key == "backend" || key == "umetrack_emm"; }
+bool needs_restart(const std::string& key) { return key == "backend" || key == "umetrack_emm" || key == "suppress_game_input_in_room_view"; }
 
 }  // namespace
 
@@ -290,6 +290,11 @@ struct Page::Impl {
                     rows.push_back(toggle("palm_pinch_recenter", "Recenter gesture",
                                           "Hold the dashboard gesture until the recenter indicator fills, then release.",
                                           recenter));
+                Row room = toggle("suppress_game_input_in_room_view", "Pause game input in Room View",
+                                  "Keep using your hands in the dashboard. Open each hand to resume game input",
+                                  flag(File::Tracker, "suppress_game_input_in_room_view", true));
+                room.pending = pending.count(room.key) != 0;
+                rows.push_back(room);
                 rows.push_back(toggle("passthrough_pinch", "Passthrough gesture", "Hold an open-palm pinch with both hands.",
                                       flag(File::Tracker, "passthrough_pinch", true)));
                 // streaming_hands (driver.txt): Steam Link builds each PC controller once, from what holds that hand
@@ -365,7 +370,7 @@ struct Page::Impl {
     }
 
     void set(const std::string& key, const std::string& v) {
-        if (needs_restart(key)) {  // only umetrack_emm comes here (the models choice is on_choose's)
+        if (needs_restart(key)) {
             std::string now = truthy(tracker.get(key, ""), false) ? "1" : "0";
             if (now == v) pending.erase(key);
             else pending[key] = v;
@@ -392,8 +397,8 @@ struct Page::Impl {
             return;
         }
         static const std::map<std::string, bool> kDefaults = {
-            {"umetrack_emm", false}, {"debug_skeleton", false},
-            {"palm_pinch_recenter", true}, {"passthrough_pinch", true}};
+            {"umetrack_emm", false}, {"debug_skeleton", false}, {"palm_pinch_recenter", true},
+            {"passthrough_pinch", true}, {"suppress_game_input_in_room_view", true}};
         auto it = kDefaults.find(key);
         if (it == kDefaults.end()) return;
         set(key, flag(file_of(key), key, it->second) ? "0" : "1");

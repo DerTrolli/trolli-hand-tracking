@@ -69,9 +69,13 @@ HandFrame HandProcessor::process(const HandState& in, const Pose& head) {
         prev_buttons_ = prev_gestures_ = 0;
         // A palm turned towards you is often hidden for a moment as unsure (UmeTrack's own model especially); keep
         // the dashboard gesture through short gaps so the hold doesn't start over with a now-closed hand.
-        if (in.timestamp_ns - last_tracked_ns_ > int64_t(dashboard_gap_ms_) * 1000000) dashboard_.reset();
+        // The held dashboard pinch too (with an instant dashboard_hold_ms it's often already held when the gap comes):
+        // letting go after the gap still opens the dashboard.
+        if (in.timestamp_ns - last_tracked_ns_ > int64_t(dashboard_gap_ms_) * 1000000) {
+            dashboard_.reset();
+            palm_held_ = false;
+        }
         system_until_ = 0;
-        palm_held_ = false;
         for (auto& u : gesture_until_) u = 0;
         pointing_ = false;
         tap_click_until_ = 0;

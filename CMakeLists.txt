@@ -233,6 +233,7 @@ if(UNIX AND NOT APPLE)
   add_executable(fht-trackerd
     src/daemon/trackerd.cpp
     src/daemon/camtap_source.cpp
+    src/daemon/room_view.cpp
     src/daemon/media_topology.cpp
     src/backends/backend_factory.cpp)
   target_link_libraries(fht-trackerd PRIVATE fht_core fht_daemon_core pthread)

@@ -105,6 +105,9 @@ bool camera_switch_pending() {
     return run({"systemctl", "--user", "--no-pager", "status", kCameraSwitchUnit}) != 4;
 }
 
+// Pause game input in Room View (#9). The tracker reads it when it starts, so it waits for Apply like the models.
+constexpr const char* kRoomViewKey = "suppress_game_input_in_room_view";
+
 bool one_of(const std::string& value, std::initializer_list<const char*> options) {
     return std::find(options.begin(), options.end(), value) != options.end();
 }
@@ -285,6 +288,7 @@ private:
             return tracker_.get_string("backend", "auto") + "\n" + tracker_.get_string("umetrack_model", "");
         if (key == "fast_hands") return fast_hands_;
         if (key == "tracking_enabled") return tracker_.get_string("enabled", "1");
+        if (key == kRoomViewKey) return tracker_.get_bool(kRoomViewKey, true) ? "1" : "0";  // on by default
         return tracker_.get_string(key, "0");
     }
 
@@ -330,6 +334,9 @@ private:
                 }
                 tracker.set("backend", edit.value);
                 tracker.set("umetrack_model", model);
+                restart = true;
+            } else if (key == kRoomViewKey) {  // the tracker reads it when it starts
+                tracker.set(key, edit.value);
                 restart = true;
             } else if (key == "umetrack_emm" && has_motion_model_) {
                 tracker.set(key, edit.value);
@@ -446,6 +453,9 @@ private:
                 else stage("backend", value, backend());
             }
         }
+        it = changes.find(kRoomViewKey);
+        if (it != changes.end())
+            stage(kRoomViewKey, std::get<bool>(it->second) ? "1" : "0", tracker_.get_bool(kRoomViewKey, true) ? "1" : "0");
         it = changes.find("umetrack_emm");
         if (it != changes.end() && has_motion_model_)
             stage("umetrack_emm", std::get<bool>(it->second) ? "1" : "0",
@@ -545,6 +555,7 @@ private:
             {"has_motion_model", has_motion_model_},
             {"tracking_enabled", displayed("tracking_enabled", enabled ? "1" : "0") == "1"},
             {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack", "mediapipe"}))},
+            {kRoomViewKey, displayed(kRoomViewKey, tracker_.get_bool(kRoomViewKey, true) ? "1" : "0") == "1"},
             {"umetrack_emm", displayed("umetrack_emm", tracker_.get_bool("umetrack_emm", false) ? "1" : "0") == "1"},
             {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "auto", "60", "90"}))},
             {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "off"})},

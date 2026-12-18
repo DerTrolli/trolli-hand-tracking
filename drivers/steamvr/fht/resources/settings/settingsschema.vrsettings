@@ -674,6 +674,32 @@
         }
       },
       {
+        "name": "/settings/driver_fht/suppress_game_input_in_room_view",
+        "type": "bool",
+        "control": "toggle",
+        "label": "Pause game input in Room View",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "control": "label",
+        "label": "Keep using your hands in the dashboard. Open each hand to resume game input.",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
+        "control": "label",
+        "label": " ",
+        "requires": {
+          "/settings/driver_fht/frame_settings": true,
+          "/settings/driver_fht/selected_tab": 2
+        }
+      },
+      {
         "name": "/settings/driver_fht/passthrough_pinch",
         "type": "bool",
         "control": "toggle",

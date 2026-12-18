@@ -126,7 +126,7 @@ struct DashboardSettings {
     int hold_ms = 0;  // instant: a quick palm pinch counts
     // The palm must have faced you this long before the pinch starts (a deliberate turn, then a pinch). A pinch that
     // starts the moment the palm "turns" is usually the tracker flipping a hand whose back faces you.
-    int arm_ms = 300;
+    int arm_ms = 0;  // off: upstream's instant pinch (Trolli, Dec 18); 300 asks the palm to settle first
     // A palm that turns more than flip_deg between two frames (under 100 ms apart) is the tracker flipping palm and
     // back, not a real turn: no arming for flip_block_ms after it. 0 = off.
     float flip_deg = 100;

@@ -290,7 +290,8 @@ static void test_dashboard() {
 static void test_dashboard_false_pinch() {
     DashboardSettings s;
     s.hand = 2;
-    s.hold_ms = 100;  // arm_ms 300, flip 100 deg / 700 ms: the defaults
+    s.hold_ms = 100;
+    s.arm_ms = 300;  // flip 100 deg / 700 ms: the defaults
     Pose head;
     PinchSettings ps;
     ps.debounce_ms = 0;

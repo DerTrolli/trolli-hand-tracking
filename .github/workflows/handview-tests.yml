@@ -36,6 +36,22 @@ jobs:
             -o build/test_handview_render
           mkdir -p render
           VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) build/test_handview_render render
+      - name: Guide hands check (software GPU)
+        run: |
+          g++ -std=c++17 -O1 -Ibuild/openvr_client -Ibuild/vulkan_headers -I. -Isrc -Iinclude -Itools \
+            tests/handview/test_handview_guide.cpp tests/handview/openvr_stub.cpp build/libfht_core.a -ldl \
+            -o build/test_handview_guide
+          mkdir -p render/guide
+          VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) build/test_handview_guide render/guide
+      - name: Ghost storyboard (render the sample, contact sheets)
+        run: |
+          g++ -std=c++17 -O1 -Ibuild/openvr_client -Ibuild/vulkan_headers -I. -Isrc -Iinclude -Itools \
+            tests/handview/ghost_storyboard.cpp tests/handview/openvr_stub.cpp build/libfht_core.a -ldl \
+            -o build/ghost_storyboard
+          mkdir -p render/storyboard
+          VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) \
+            build/ghost_storyboard tests/handview/storyboard_sample.json render/storyboard
+          python3 tests/handview/storyboard_sheet.py tests/handview/storyboard_sample.json render/storyboard render/storyboard
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: handview-render-check, path: render/ }

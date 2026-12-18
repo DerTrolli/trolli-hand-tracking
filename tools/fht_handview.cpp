@@ -4,6 +4,9 @@
 // pictures would overlap (hands folded, palm to palm, fingers interlocked) both hands are drawn into the left overlay
 // with one depth buffer and the right one is hidden: then the hands hide each other as real hands do
 // (hand_model_merge = 0 in driver.txt turns this off).
+// A packet with pad & 1 is a guide hand (an app showing where to hold your hand, not your hand): drawn as the ghost
+// in its own color (hand_guide_color_left / _right), whatever hand_model says, with a ring on the back of the hand and
+// a dot on the palm so the facing reads; it follows hand_model_when like your own hands.
 //
 //   --show hand      a hand model (default)
 //   --show skeleton  the debug skeleton: tracked joints (green), the skeleton SteamVR is given (pink), the device pose
@@ -431,6 +434,55 @@ void hand_model(std::vector<Inst>& out, const debugview::HandPacket& hp, const f
     // The wrist, across.
     Vec3 across = normalize(J(7) - J(22), {1, 0, 0});
     seg(J(1) + across * 0.012f, 0.0145f, J(1) - across * 0.012f, 0.0135f);
+}
+
+// Guide hands only: two small light marks that say which way the hand faces. A see-through hand looks nearly the
+// same palm-on and back-on, and palm vs back is the instruction. On the back of the hand, centered on the back of the
+// palm and flat on it: a ring. On the palm side, at the palm's center: a small filled disc (a dot). Both are
+// depth tested against the hand's own depth pass, so the one on the far side of the hand is hidden by the hand
+// whatever the fingers do (open, fist, pinch): the back to the eye shows the ring, the palm to the eye shows the dot,
+// never both. (Fingernails were tried first: a fist or a pinch seen from the back hides them, and bent fingertips seen
+// from the palm side let them peek out at the rim.) Neutral white, mixed a little towards the hand's color.
+// Sizes are meters in the generic hand's bind pose (`m`, 9.05 cm wrist to middle knuckle), scaled by the hand's size
+// the way hand_skin::bones() scales the mesh (0.7 to 1.4 of the bind length), so a big hand doesn't sink them. The
+// lifts come from the mesh: at the palm center the highest dorsal surface within the ring's 1.65 cm reach is 20.0 mm
+// above the wrist-knuckle line (18.4 mm within 6 mm), and the palm side is 19.2 mm below it within 7 mm; the ring's tube
+// bottom is 0.2 mm under the first, the disc's flat underside 0.7 mm under the second.
+void guide_marks(std::vector<Inst>& out, const debugview::HandPacket& hp, const float rgb[3], const hand_skin::Mesh& m,
+                 const float* ok_rgb = nullptr) {
+    auto J = [&](int j) { return v3(hp.joints[j]); };
+    const float k = std::clamp(length(J(12) - J(1)) / std::max(m.f[1].len, 1e-4f), 0.7f, 1.4f);
+    float col[3] = {0.82f + 0.18f * rgb[0], 0.82f + 0.18f * rgb[1], 0.82f + 0.18f * rgb[2]};
+    if (ok_rgb)  // in place: the marks in the ok color, a little brighter, and thicker (not hue alone: color blindness)
+        for (int i = 0; i < 3; ++i) col[i] = std::min(1.0f, ok_rgb[i] * 1.25f);
+    const float thick = ok_rgb ? 1.6f : 1.0f;
+    const Vec3 f = normalize(J(12) - J(1), {0, 1, 0});
+    Vec3 a0 = J(22) - J(7);  // across the knuckles, index to little
+    a0 = normalize(a0 - f * dot(a0, f), {1, 0, 0});
+    const float sgn = hp.side == 1 ? 1.0f : -1.0f;  // back = sgn * a0 x f (+Y of the joints)
+    const Vec3 back = normalize(cross(a0, f) * sgn, {0, 1, 0});
+    const Vec3 mid = J(1) + (J(12) - J(1)) * 0.5f;  // the palm's center
+    {  // The ring on the back.
+        const Vec3 c = mid + back * (0.0224f * k);
+        const float R = 0.0165f * k, r = 0.0026f * k * thick;
+        const int n = 14;
+        const float pi = 3.14159265f;
+        for (int i = 0; i < n; ++i) {
+            float t0 = 2 * pi * i / n, t1 = 2 * pi * (i + 1) / n;
+            Vec3 p0 = c + f * (std::cos(t0) * R) + a0 * (std::sin(t0) * R);
+            Vec3 p1 = c + f * (std::cos(t1) * R) + a0 * (std::sin(t1) * R);
+            capsule(out, p0, r, p1, r, col, 0.0f);
+        }
+    }
+    {  // The dot on the palm: five parallel capsules across, 1.4 cm wide and 4 mm thick, filling a disc.
+        const Vec3 c = mid - back * (0.0205f * k);
+        const float rc = 0.0050f * k, r = 0.0020f * k;  // the capsules' centers fill a 1 cm disc, the tube adds 2 mm round it
+        for (int i = -2; i <= 2; ++i) {
+            const float y = 0.00225f * k * i;  // rows 2.25 mm apart
+            float h = std::sqrt(std::max(rc * rc - y * y, 0.0f));
+            capsule(out, c + f * y - a0 * h, r, c + f * y + a0 * h, r, col, 0.0f);
+        }
+    }
 }
 
 const float kGreen[3] = {0.24f, 0.88f, 0.48f};  // tracked joints
@@ -1005,7 +1057,9 @@ struct Draw {
     int side = 0;          // 0 left, 1 right
     VkDescriptorSet bones = VK_NULL_HANDLE;  // the mesh's bones (a slot's bones_set or bones2_set)
     // The picture's capsules (the first Draw's say; they hold both hands' when two hands share a picture)
-    uint32_t under = 0;    // capsules drawn with depth testing (the capsule hand)
+    bool guide = false;    // a guide hand: its mesh is drawn after the other hands', colors only (see render())
+    uint32_t pre = 0;      // capsules drawn first (the capsule hands, before any guide mesh)
+    uint32_t under = 0;    // capsules drawn with depth testing (the capsule hands, then the guide marks)
     uint32_t count = 0;    // all capsules; the rest are markers
     bool on_top = false;   // markers drawn over the hand
 };
@@ -1054,7 +1108,10 @@ void render(Vk& v, Renderer& r, Slot& s, const std::array<float, 16> vp[2], cons
         std::memcpy(pc + 28, d.edge, 16);
         v.CmdPushConstants(s.cmd, r.layout, stages, 0, kPushBytes, pc);
         // The meshes: every hand's depth first, then their colors, so with two hands only the surface nearest the eye
-        // shows (one hand's fingers in front of the other's palm, and behind it where they pass behind).
+        // shows (one hand's fingers in front of the other's palm, and behind it where they pass behind). A guide hand
+        // goes last, so its depth (which gives it the front surface only, no back wall showing through) can't hide a
+        // real hand behind it: the real hands' depth and colors are in by then, the guide's depth is tested against
+        // them, and its translucent color lands over the real hand where it is in front.
         auto bind_hand = [&](const Draw& h) {
             const GpuModel& gm = *h.model;
             VkDeviceSize off = 0;
@@ -1062,48 +1119,50 @@ void render(Vk& v, Renderer& r, Slot& s, const std::array<float, 16> vp[2], cons
             v.CmdBindIndexBuffer(s.cmd, gm.index, 0, VK_INDEX_TYPE_UINT32);
             v.CmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 1, 1, &h.bones, 0, nullptr);
         };
-        v.CmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.white_set, 0, nullptr);
-        v.CmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.mesh_depth);
-        for (int h = 0; h < nd; ++h) {
-            if (!ds[h].model) continue;
-            bind_hand(ds[h]);
-            for (const auto& part : ds[h].model->parts) v.CmdDrawIndexed(s.cmd, part.count, 1, part.first, 0, 0);
-        }
-        for (int h = 0; h < nd; ++h) {
-            const Draw& dh = ds[h];
-            if (!dh.model) continue;
-            const GpuModel& gm = *dh.model;
-            bind_hand(dh);
-            v.CmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.mesh_color);
-            // Each part with its texture, color (times the chosen tint) and glow (the solid look; the ghost keeps its
-            // outline color there).
-            for (const auto& part : gm.parts) {
-                VkDescriptorSet ts = part.texture >= 0 && size_t(part.texture) < gm.sets.size() ? gm.sets[part.texture] : r.white_set;
-                v.CmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &ts, 0, nullptr);
-                float pp[12];
-                for (int k = 0; k < 3; ++k) pp[k] = dh.color[k] * (dh.look[2] > 0.5f ? part.color[k] : 1.0f);
-                pp[3] = dh.color[3];
-                std::memcpy(pp + 4, dh.look, 16);
-                std::memcpy(pp + 8, dh.edge, 16);
-                if (dh.look[2] > 0.5f)
-                    for (int k = 0; k < 3; ++k) pp[8 + k] = part.emissive[k];
-                v.CmdPushConstants(s.cmd, r.layout, stages, 80, 48, pp);
-                v.CmdDrawIndexed(s.cmd, part.count, 1, part.first, 0, 0);
-            }
-        }
-        if (d.count > 0) {
+        auto capsules = [&](VkPipeline pipe, uint32_t first, uint32_t n) {
+            if (n == 0) return;
             VkBuffer bufs[2] = {r.verts, s.inst};
             VkDeviceSize offs[2] = {0, 0};
             v.CmdBindVertexBuffers(s.cmd, 0, 2, bufs, offs);
-        }
-        if (d.under > 0) {
-            v.CmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.depth_on);
-            v.CmdDraw(s.cmd, r.vert_count, d.under, 0, 0);
-        }
-        if (d.count > d.under) {
-            v.CmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.on_top ? r.depth_off : r.depth_on);
-            v.CmdDraw(s.cmd, r.vert_count, d.count - d.under, 0, d.under);
-        }
+            v.CmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            v.CmdDraw(s.cmd, r.vert_count, n, 0, first);
+        };
+        auto meshes = [&](bool guide) {
+            v.CmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.white_set, 0, nullptr);
+            v.CmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.mesh_depth);
+            for (int h = 0; h < nd; ++h) {
+                if (!ds[h].model || ds[h].guide != guide) continue;
+                bind_hand(ds[h]);
+                for (const auto& part : ds[h].model->parts) v.CmdDrawIndexed(s.cmd, part.count, 1, part.first, 0, 0);
+            }
+            for (int h = 0; h < nd; ++h) {
+                const Draw& dh = ds[h];
+                if (!dh.model || dh.guide != guide) continue;
+                const GpuModel& gm = *dh.model;
+                bind_hand(dh);
+                v.CmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.mesh_color);
+                // Each part with its texture, color (times the chosen tint) and glow (the solid look; the ghost keeps
+                // its outline color there).
+                for (const auto& part : gm.parts) {
+                    VkDescriptorSet ts = part.texture >= 0 && size_t(part.texture) < gm.sets.size() ? gm.sets[part.texture] : r.white_set;
+                    v.CmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &ts, 0, nullptr);
+                    float pp[12];
+                    for (int k = 0; k < 3; ++k) pp[k] = dh.color[k] * (dh.look[2] > 0.5f ? part.color[k] : 1.0f);
+                    pp[3] = dh.color[3];
+                    std::memcpy(pp + 4, dh.look, 16);
+                    std::memcpy(pp + 8, dh.edge, 16);
+                    if (dh.look[2] > 0.5f)
+                        for (int k = 0; k < 3; ++k) pp[8 + k] = part.emissive[k];
+                    v.CmdPushConstants(s.cmd, r.layout, stages, 80, 48, pp);
+                    v.CmdDrawIndexed(s.cmd, part.count, 1, part.first, 0, 0);
+                }
+            }
+        };
+        meshes(false);
+        capsules(r.depth_on, 0, d.pre);  // the capsule hands, in front of / behind the real meshes by depth
+        meshes(true);
+        capsules(r.depth_on, d.pre, d.under - d.pre);  // the guide marks, depth tested against everything above
+        capsules(d.on_top ? r.depth_off : r.depth_on, d.under, d.count - d.under);  // the markers
     }
     v.CmdEndRenderPass(s.cmd);
     if (s.timer) {
@@ -1202,7 +1261,27 @@ struct Settings {
     float hold_opacity = 0.35f;  // hand_model_hold_opacity: a held lost hand dims to this by the hold's end (1 = no dimming)
     int hold_ms = 0;             // lost_hand_hold_ms: how long the driver holds a lost hand (what the dimming spans)
     bool merge = true;                           // hand_model_merge: both hands in one picture where they meet
+    // Guide hands (a packet with pad & 1): the ghost in the side's color, whatever hand_model is.
+    float guide_color[2][3] = {{0.251f, 0.549f, 0.902f}, {1.0f, 0.6f, 0.2f}};  // hand_guide_color_left / _right
+    float guide_body = 0.26f, guide_edge = 0.95f;  // hand_guide_body, hand_guide_edge
+    float guide_ok[3] = {0.243f, 0.659f, 0.408f};  // hand_guide_color_ok: Trolli Tools GREEN 3EA868
 };
+
+// Whether a packet is a guide hand.
+bool is_guide(const debugview::HandPacket& hp) { return (hp.pad & 1) != 0; }
+// A guide hand that the app says is matched by the real hand (pad bit 1, "in place"): outline and marks turn
+// hand_guide_color_ok (Trolli Tools GREEN), the body keeps its side's color so left and right stay readable.
+bool is_guide_ok(const debugview::HandPacket& hp) { return (hp.pad & 3) == 3; }
+
+// Which slot of a side to draw: the tracked hand (0) while it is live, else the guide (1) while that is live, else the
+// one heard from last (so its valid = 0 hides the hand at once).
+template <class TP>
+int pick_slot(bool real_valid, TP real_got, bool guide_valid, TP guide_got, TP now) {
+    const auto fresh = std::chrono::milliseconds(300);
+    if (real_valid && now - real_got < fresh) return 0;
+    if (guide_valid && now - guide_got < fresh) return 1;
+    return guide_got > real_got ? 1 : 0;
+}
 
 struct Overrides {  // what the command line gave
     std::string show, look, when;
@@ -1243,7 +1322,44 @@ Settings resolve(Config& cfg, const Overrides& o) {
     else if (parse_color(cfg.get_string("hand_color", "auto"), c)) std::memcpy(st.color, c, sizeof(c));
     if (o.edge_set) std::memcpy(st.edge, o.edge, sizeof(c)), st.edge_set = true;
     else if (parse_color(cfg.get_string("hand_edge_color", "auto"), c)) std::memcpy(st.edge, c, sizeof(c)), st.edge_set = true;
+    if (parse_color(cfg.get_string("hand_guide_color_left", "auto"), c)) std::memcpy(st.guide_color[0], c, sizeof(c));
+    if (parse_color(cfg.get_string("hand_guide_color_right", "auto"), c)) std::memcpy(st.guide_color[1], c, sizeof(c));
+    if (parse_color(cfg.get_string("hand_guide_color_ok", "auto"), c)) std::memcpy(st.guide_ok, c, sizeof(st.guide_ok));
+    st.guide_body = std::clamp(static_cast<float>(cfg.get_double("hand_guide_body", 0.26)), 0.0f, 1.0f);
+    st.guide_edge = std::clamp(static_cast<float>(cfg.get_double("hand_guide_edge", 0.95)), 0.0f, 1.0f);
     return st;
+}
+
+// How a hand mesh is drawn (color, ghost or solid look, outline). A guide hand is always the ghost, in its side's
+// color with its own body and outline strength, whatever the user's look is (and hand_color, hand_edge_color: those
+// are for your own hands).
+void hand_look(Draw& d, const GpuModel* model, int side, bool guide, const Settings& st, bool ghost, bool ok = false) {
+    d.model = model;
+    d.side = side;
+    if (guide) {
+        std::memcpy(d.color, st.guide_color[side], sizeof(st.guide_color[side]));
+        d.color[3] = 1;
+        d.look[0] = st.guide_body;
+        d.look[1] = st.guide_edge;
+        d.look[2] = 0.0f;
+        d.edge[0] = d.edge[1] = d.edge[2] = 1.0f;  // the outline: white part of the way, as the default ghost
+        d.edge[3] = 0.6f;
+        if (ok) {  // in place: a full green outline
+            std::memcpy(d.edge, st.guide_ok, sizeof(st.guide_ok));
+            d.edge[3] = 1.0f;
+            d.look[1] = std::max(d.look[1], 0.95f);
+        }
+        return;
+    }
+    std::memcpy(d.color, st.color, sizeof(st.color));
+    d.color[3] = 1;
+    // Ghost: faint body, bright outline (hand_ghost_body, hand_ghost_edge). Solid: shaded.
+    d.look[0] = st.ghost_body;
+    d.look[1] = st.ghost_edge;
+    d.look[2] = ghost ? 0.0f : 1.0f;  // solid and textured: lit, texture x color
+    // The outline: white part of the way by default, a chosen color nearly all the way.
+    std::memcpy(d.edge, st.edge, sizeof(st.edge));
+    d.edge[3] = st.edge_set ? 0.9f : 0.6f;
 }
 
 // Whether both hands go in one picture this frame. `gap`: how far apart their pictures are (hand_gap; only meaningful
@@ -1422,6 +1538,10 @@ int main(int argc, char** argv) {
     bool merged = false;         // both hands in the left overlay
     std::chrono::steady_clock::time_point merged_seen{};  // last time both hands were tracked and merged
     Clock::time_point got[2] = {};
+    // Guide hands (pad & 1) have their own slot per side, so they never replace a tracked hand: per frame the
+    // tracked hand is drawn while it is live (a packet in the last 300 ms, valid), else the guide.
+    debugview::HandPacket slot[2][2];  // [side][0 tracked, 1 guide]
+    Clock::time_point slot_got[2][2] = {};
     bool shown[2] = {false, false}, have_drawn[2] = {false, false};
     // Fading (hand_model_fade_ms): each overlay's opacity, what SteamVR was last given, and when a held hand's hold began.
     float alpha[2] = {0, 0}, alpha_set[2] = {-1, -1};
@@ -1444,6 +1564,8 @@ int main(int argc, char** argv) {
                                                                     vr::Prop_SecondsFromVsyncToPhotons_Float);
     if (hz <= 0) hz = 90;
     std::vector<Inst> inst;
+    std::vector<Inst> marks;  // the guide hands' marks, after the capsule hands in `inst`; kept, cleared per frame
+    marks.reserve(64);
     auto size_width = [&](int z) { return width * kEyeSizes[z] / kEyeAtWidth; };
 
     for (;;) {
@@ -1466,10 +1588,17 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (hp.magic == debugview::kMagic && hp.side < 2) {
-                last[hp.side] = hp;
-                got[hp.side] = Clock::now();
+                const int k = is_guide(hp) ? 1 : 0;
+                slot[hp.side][k] = hp;
+                slot_got[hp.side][k] = Clock::now();
                 ++packets;
             }
+        }
+        for (int s = 0; s < 2; ++s) {
+            const int k = pick_slot(slot[s][0].valid != 0, slot_got[s][0], slot[s][1].valid != 0, slot_got[s][1],
+                                    Clock::now());
+            last[s] = slot[s][k];
+            got[s] = slot_got[s][k];
         }
 
         // driver.txt changed: new settings, everything drawn again. Started by the driver, quit once there's nothing
@@ -1588,7 +1717,12 @@ int main(int argc, char** argv) {
                 packet_device(cur[s], now_dev[s]);
             }
         }
-        const float margin_m = model ? model->margin : 0.022f, cuff_m = model ? model->cuff : 0.03f;
+        // Guide hands are the generic hand, fitted to the joints, whatever model the user's hands wear.
+        const GpuModel* guide_model = nullptr;
+        for (int s = 0; s < 2; ++s)
+            if (want_hand && live[s] && is_guide(last[s])) guide_model = get_model("generic");
+        float margin_m = model ? model->margin : 0.022f, cuff_m = model ? model->cuff : 0.03f;
+        if (guide_model) margin_m = std::max(margin_m, guide_model->margin), cuff_m = std::max(cuff_m, guide_model->cuff);
         // The quad for the hands in `mask` (bit 0 left, bit 1 right): at their middle, turned to face the eyes, kept
         // upright, and as big as they need.
         auto quad_for = [&](int mask) {
@@ -1666,12 +1800,15 @@ int main(int argc, char** argv) {
                     since = now_dev[s] * inverse(drawn_dev[o][s]);
                     const Pose back = inverse(since);
                     still = joint_move(cur[s], moved(drawn[o][s], since)) < 0.0007f &&
+                            is_guide(cur[s]) == is_guide(drawn[o][s]) && is_guide_ok(cur[s]) == is_guide_ok(drawn[o][s]) &&
                             distance(transform(back, eyes[0]), drawn_eyes[o][0]) < 0.003f &&
                             distance(transform(back, eyes[1]), drawn_eyes[o][1]) < 0.003f;
                 } else {
                     still = distance(eyes[0], drawn_eyes[o][0]) < 0.003f && distance(eyes[1], drawn_eyes[o][1]) < 0.003f;
                     for (int s = 0; s < 2 && still; ++s)
-                        if (joint_move(cur[s], drawn[o][s]) >= 0.0007f) still = false;
+                        if (joint_move(cur[s], drawn[o][s]) >= 0.0007f || is_guide(cur[s]) != is_guide(drawn[o][s]) ||
+                            is_guide_ok(cur[s]) != is_guide_ok(drawn[o][s]))
+                            still = false;
                 }
                 if (still) {
                     if (mask != 3) {
@@ -1717,6 +1854,7 @@ int main(int argc, char** argv) {
             Draw ds[2];
             int nd = 0;
             inst.clear();
+            marks.clear();
             for (int s = 0; s < 2; ++s) {
                 if (!(mask & (1 << s))) continue;
                 Draw& d = ds[nd];
@@ -1724,39 +1862,38 @@ int main(int argc, char** argv) {
                 float (*bones_p)[16] = nd == 0 ? sl.bones_p : sl.bones2_p;
                 d.bones = nd == 0 ? sl.bones_set : sl.bones2_set;
                 ++nd;
-                if (model) {
+                // A guide hand: the generic hand as a ghost, fitted to the joints (it has no bones, only joints).
+                const bool guide = want_hand && is_guide(cur[s]) && guide_model;
+                const GpuModel* hm = guide ? guide_model : model;
+                if (hm) {
                     Vec3 J[26];
                     for (int j = 0; j < 26; ++j) J[j] = v3(cur[s].joints[j]);
                     // Valve's rig follows SteamVR's skeleton as games draw it (no stretching); other models are fitted
                     // to the tracked joints.
-                    if (model->mesh[s].rig && st.fit != "joints") {
+                    if (hm->mesh[s].rig && st.fit != "joints" && !guide) {
                         Pose bp[26];
                         for (int b = 1; b < 26; ++b)
                             bp[b] = {v3(cur[s].bones[b]), Quat{cur[s].bone_rot[b][0], cur[s].bone_rot[b][1],
                                                                 cur[s].bone_rot[b][2], cur[s].bone_rot[b][3]}};
-                        hand_skin::rig_matrices(model->mesh[s], bp, bones_p);
+                        hand_skin::rig_matrices(hm->mesh[s], bp, bones_p);
                     } else {
-                        hand_skin::bone_matrices(hand_skin::bones(model->mesh[s], J, st.palm_mm * 0.001f, st.finger_width), bones_p);
+                        hand_skin::bone_matrices(hand_skin::bones(hm->mesh[s], J, st.palm_mm * 0.001f, st.finger_width), bones_p);
                     }
-                    d.model = model;
-                    d.side = s;
-                    std::memcpy(d.color, st.color, sizeof(st.color));
-                    d.color[3] = 1;
-                    // Ghost: faint body, bright outline (hand_ghost_body, hand_ghost_edge). Solid: shaded.
-                    d.look[0] = st.ghost_body;
-                    d.look[1] = st.ghost_edge;
-                    d.look[2] = look == "ghost" ? 0.0f : 1.0f;  // solid and textured: lit, texture x color
-                    // The outline: white part of the way by default, a chosen color nearly all the way.
-                    std::memcpy(d.edge, st.edge, sizeof(st.edge));
-                    d.edge[3] = st.edge_set ? 0.9f : 0.6f;
+                    hand_look(d, hm, s, guide, st, look == "ghost", guide && is_guide_ok(cur[s]));
+                    d.guide = guide;
                 }
-                if (want_hand && !model) hand_model(inst, cur[s], st.color);
+                if (want_hand && !hm) hand_model(inst, cur[s], st.color);
+                if (guide)
+                    guide_marks(marks, cur[s], st.guide_color[s], guide_model->mesh[s],
+                                is_guide_ok(cur[s]) ? st.guide_ok : nullptr);
             }
             Draw& d = ds[0];  // the capsules: both hands' first (depth tested), then the markers
+            d.pre = static_cast<uint32_t>(inst.size());
+            inst.insert(inst.end(), marks.begin(), marks.end());
             d.under = static_cast<uint32_t>(inst.size());
-            if (want_skel)
+            if (want_skel)  // not a guide hand's: its packet has no bones, device or up vectors
                 for (int s = 0; s < 2; ++s)
-                    if (mask & (1 << s)) skeleton_markers(inst, cur[s]);
+                    if ((mask & (1 << s)) && !is_guide(cur[s])) skeleton_markers(inst, cur[s]);
             if (border) {
                 Vec3 hx = q.x * (q.width / 2), hy = q.y * (q.width / 2);
                 Vec3 k4[4] = {q.c - hx - hy, q.c + hx - hy, q.c + hx + hy, q.c - hx + hy};
@@ -1764,6 +1901,7 @@ int main(int argc, char** argv) {
             }
             d.count = std::min<uint32_t>(static_cast<uint32_t>(inst.size()), kMaxInst);
             d.under = std::min(d.under, d.count);
+            d.pre = std::min(d.pre, d.under);
             d.on_top = want_hand && want_skel;
             if (d.count) std::memcpy(sl.inst_p, inst.data(), d.count * sizeof(Inst));
             std::array<float, 16> vp[2] = {eye_matrix(q, eyes[0]), eye_matrix(q, eyes[1])};

@@ -29,11 +29,16 @@
 #include <unistd.h>
 #endif
 
+#ifndef _WIN32
+#include "dashboard_settings.h"
+#endif
+
 #include "common/config.h"
 #include "common/pacing.h"
 #include "common/udp.h"
 #include "fht/debug_view.h"
 #include "gestures/angular_velocity.h"
+#include "output/room_view_gate.h"
 #include "output/controller_handover.h"
 #include "output/short_hand_hold.h"
 #include "output/packet.h"
@@ -288,6 +293,14 @@ public:
         // Meta's microgestures: thumb tap (also sent as the index pinch by default); swipes = thumbstick flicks.
         // The stick's click and touch are pointing (index out, others curled), as Steam Link's index_point.
         in->CreateBooleanComponent(c, "/input/thumb_tap/click", &tap_click_);
+        in->CreateBooleanComponent(c, "/input/ui_primary/click", &ui_primary_);
+        in->CreateBooleanComponent(c, "/input/ui_secondary/click", &ui_secondary_);
+        in->CreateScalarComponent(c, "/input/ui_scroll/x", &ui_x_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateScalarComponent(c, "/input/ui_scroll/y", &ui_y_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateBooleanComponent(c, "/input/ui_scroll/click", &ui_click_);
+        in->CreateBooleanComponent(c, "/input/ui_scroll/touch", &ui_touch_);
         in->CreateScalarComponent(c, "/input/swipe/x", &swipe_x_, vr::VRScalarType_Absolute,
                                   vr::VRScalarUnits_NormalizedTwoSided);
         in->CreateScalarComponent(c, "/input/swipe/y", &swipe_y_, vr::VRScalarType_Absolute,
@@ -493,7 +506,8 @@ public:
             // dashboard's laser is Meta's pointer ray (aim) on /pose/tip while the dashboard is open or no game runs
             // (Auto: what fht_handview says SteamVR shows; without it, the dashboard's open / close events). Without
             // pose components the laser's pose was the device pose in those moments.
-            const bool game_pose = shown_known_ ? !shown_dash_ && shown_game_ : !dashboard_;
+            const bool room_view = (ui_flags_ & wire::kRoomView) != 0;
+            const bool game_pose = !room_view && (shown_known_ ? !shown_dash_ && shown_game_ : !dashboard_);
             const bool index_pose = device_mode_ == DeviceMode::Index || (device_mode_ == DeviceMode::Auto && game_pose);
             // With a tip pose the device pose is always the hand's (Index-style) and the laser goes on /pose/tip:
             // Meta's pointer ray while the dashboard laser is in use, else the device pose itself (as games had it).
@@ -602,7 +616,10 @@ public:
             send_bool(passthrough_click_, pt_active_);
             bool sys = system_button_ && (w->buttons & wire::kSystem) != 0;
             send_bool(system_click_, sys);
-            update_gestures(w->gestures);
+            const auto ui = dashboard_input(*w, ui_flags_, side_ == Side::Left ? 0 : 1);
+            send_bool(ui_primary_, ui & kUiPrimary);
+            send_bool(ui_secondary_, ui & kUiSecondary);
+            update_gestures(room_view ? (ui & kUiGestures) : w->gestures, room_view);
             send_bool(recenter_click_, system_button_ && (w->gestures & wire::kRecenterHeld) != 0);
             if (sys != last_system_) log("%s system button %s", serial(), sys ? "DOWN" : "up");
             last_system_ = sys;
@@ -656,6 +673,8 @@ public:
             send_bool(system_click_, false);
             send_bool(recenter_click_, false);
             send_bool(passthrough_click_, false);
+            send_bool(ui_primary_, false);
+            send_bool(ui_secondary_, false);
             pt_active_ = false;
             if (!hold && debug_view_ && debug_was_valid_) send_debug(false, {}, {}, {});
             update_gestures(0);
@@ -821,6 +840,7 @@ public:
     void set_point_click(bool on) { point_click_ = on; }
     void set_dashboard(bool open) { dashboard_ = open; }
     // From fht_handview (SteamVR's own answer): known = heard from it lately.
+    void set_ui_flags(uint32_t flags) { ui_flags_ = flags; }
     void set_shown(bool known, bool dashboard, bool game) { shown_known_ = known, shown_dash_ = dashboard, shown_game_ = game; }
 
     void set_lookahead_blend(float ease_ms, float still_mps, float full_mps) {
@@ -881,7 +901,7 @@ public:
         interp_buf_.push_back({ts, now, hs, aim});
         // Keep the frames by time, not count: at 90 a second four frames are only ~33 ms, less than a stream's
         // lateness allowance over Wi-Fi, so the shown time fell before the oldest frame and the hand stuck and
-        // jumped (Minty, 2026-12-07: juddery and bouncy over Steam Link with fast hands).
+        // jumped (Minty, 2026-12-07: juddery and bouncy over Steam Link at higher tracking frequencies).
         while (interp_buf_.size() > 3 && (interp_buf_.size() > 48 || interp_buf_.back().ts - interp_buf_[1].ts > kInterpKeepNs))
             interp_buf_.pop_front();
         ease_start_ = std::chrono::steady_clock::now();  // for the motion log's phase bins
@@ -1316,6 +1336,8 @@ private:
     const char* gap_why_ = "";
     vr::VRInputComponentHandle_t pinch_value_[4]{}, pinch_click_[4]{};
     vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, recenter_click_{}, passthrough_click_{}, skeleton_{};
+    uint32_t ui_flags_ = 0;
+    vr::VRInputComponentHandle_t ui_primary_{}, ui_secondary_{}, ui_x_{}, ui_y_{}, ui_click_{}, ui_touch_{};
     vr::VRInputComponentHandle_t tap_click_{}, swipe_x_{}, swipe_y_{}, swipe_click_{}, swipe_touch_{};
     uint8_t last_gestures_ = 0;
     // Inputs go to SteamVR only when they change (SteamVR keeps the last value). Steam Link on the Frame logs a
@@ -1347,8 +1369,7 @@ public:
         swipe_accel_start_ = std::clamp(start, 0.0f, 1.0f);
     }
 private:
-    void update_gestures(uint8_t g) {
-        auto* in = vr::VRDriverInput();
+    void update_gestures(uint8_t g, bool room = false) {
         float x = (g & wire::kSwipeRight) ? 1.0f : (g & wire::kSwipeLeft) ? -1.0f : 0.0f;
         float y = (g & wire::kSwipeUp) ? 1.0f : (g & wire::kSwipeDown) ? -1.0f : 0.0f;
         // Optional scroll acceleration (swipe_accel_s, off by default): the stick starts at swipe_accel_start and
@@ -1363,14 +1384,18 @@ private:
             x *= v;
             y *= v;
         }
-        send_bool(tap_click_, (g & wire::kThumbTap) != 0);
-        send_scalar(swipe_x_, x);
-        send_scalar(swipe_y_, y);
+        send_bool(tap_click_, !room && (g & wire::kThumbTap) != 0);
+        send_scalar(swipe_x_, room ? 0 : x);
+        send_scalar(swipe_y_, room ? 0 : y);
+        send_scalar(ui_x_, x);
+        send_scalar(ui_y_, y);
         bool point = (g & wire::kIndexPoint) != 0;
         // Pointing presses the thumbstick only with pointing_click = 1 (Steam Link's way). Off by default: a stick
         // press while pointing set off other apps' stick-click shortcuts (Framecorder's clip, users 2026-12-08).
-        send_bool(swipe_click_, point && point_click_);
-        send_bool(swipe_touch_, point);
+        send_bool(swipe_click_, !room && point && point_click_);
+        send_bool(swipe_touch_, !room && point);
+        send_bool(ui_click_, point && point_click_);
+        send_bool(ui_touch_, point);
         uint8_t fresh = g & ~last_gestures_ & ~(wire::kIndexPoint | wire::kRecenterHeld);
         if (fresh)
             log("%s microgesture:%s%s%s%s%s", serial(), (fresh & wire::kThumbTap) ? " tap (a)" : "",
@@ -1419,6 +1444,7 @@ public:
         VR_INIT_SERVER_DRIVER_CONTEXT(ctx);
         load_settings(true);
         if (!enabled_) {
+            start_dashboard_settings();
             log("disabled in %s", settings_path().string().c_str());
             return vr::VRInitError_None;
         }
@@ -1443,6 +1469,7 @@ public:
             vr::VRServerDriverHost()->TrackedDeviceAdded(hands_[s]->serial(), vr::TrackedDeviceClass_Controller, dev);
         }
         apply_hand_settings();
+        start_dashboard_settings();
         running_ = true;
         rx_ = std::thread([this] { receive_loop(); });
         log("listening on UDP %u", static_cast<unsigned>(port_));
@@ -1451,6 +1478,10 @@ public:
 
     void Cleanup() override {
 #ifndef _WIN32
+        if (dashboard_settings_.joinable()) {
+            dashboard_settings_worker_.stop();
+            dashboard_settings_.join();
+        }
         if (handview_pid_ > 0) kill(handview_pid_, SIGTERM);  // it also quits by itself when SteamVR does
 #endif
         running_ = false;
@@ -1465,6 +1496,7 @@ public:
     void LeaveStandby() override {}
 
     void RunFrame() override {
+        if (running_ || dashboard_settings_active()) poll_dashboard();
         if (!running_) return;
         auto now = std::chrono::steady_clock::now();
         if (last_run_ != std::chrono::steady_clock::time_point{})
@@ -1488,17 +1520,6 @@ public:
             }
             manage_handview(now);
         }
-        // The dashboard opening and closing (the laser's pose is used while it's open; see device_pose).
-        for (vr::VREvent_t ev; vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev));) {
-            if (ev.eventType == vr::VREvent_DashboardActivated || ev.eventType == vr::VREvent_DashboardDeactivated) {
-                bool open = ev.eventType == vr::VREvent_DashboardActivated;
-                log("dashboard %s", open ? "opened" : "closed");
-                ev_dash_ = open;
-                for (auto& h : hands_)
-                    if (h) h->set_dashboard(open);
-            }
-        }
-        poll_shown(now);
         wire::Packet pkt, ahead;
         std::deque<wire::Packet> backlog;
         bool fresh, have_ahead;
@@ -1513,6 +1534,8 @@ public:
             if (have_ahead) ahead = inbox_.ahead;
             backlog.swap(inbox_.backlog);
         }
+        for (auto& hand : hands_)
+            if (hand) hand->set_ui_flags(fresh ? pkt.flags : 0u);
         // How old is this hand data? Its timestamp is the camera exposure (Frame's CLOCK_MONOTONIC). On the Frame
         // that's our clock too; on the PC it isn't, so use the time since it arrived plus the Frame's
         // camera-to-packet time (fht-trackerd logs it; assumed_frame_latency_ms).
@@ -2172,6 +2195,62 @@ private:
     bool handview_missing_logged_ = false;
 
     Config cfg_;
+    bool dashboard_settings_active() const {
+#ifndef _WIN32
+        return dashboard_settings_.joinable();
+#else
+        return false;
+#endif
+    }
+
+    void poll_dashboard() {
+        bool settings_changed = false;
+        for (vr::VREvent_t ev; vr::VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev));) {
+            if (ev.eventType == vr::VREvent_DashboardActivated || ev.eventType == vr::VREvent_DashboardDeactivated) {
+                bool open = ev.eventType == vr::VREvent_DashboardActivated;
+                log("dashboard %s", open ? "opened" : "closed");
+                dashboard_event_open_ = open;
+                for (auto& h : hands_)
+                    if (h) h->set_dashboard(open);
+            } else if (ev.eventType == vr::VREvent_AnyDriverSettingsChanged ||
+                       ev.eventType == vr::VREvent_OtherSectionSettingChanged) {
+                settings_changed = true;
+            }
+        }
+        poll_shown(std::chrono::steady_clock::now());
+#ifndef _WIN32
+        if (dashboard_settings_active()) {
+            // fht_handview queries IVROverlay::IsDashboardVisible using the OpenVR client API.
+            const bool visible = st_known_ ? st_dash_ : dashboard_event_open_;
+            if (visible != settings_dashboard_open_ || settings_changed) {
+                settings_dashboard_open_ = visible;
+                dashboard_settings_worker_.update(visible, settings_changed);
+            }
+        }
+#endif
+    }
+
+    void start_dashboard_settings() {
+#ifndef _WIN32
+        if (on_frame_) {
+            settings_dashboard_open_ = false;
+            dashboard_event_open_ = false;
+            dashboard_settings_ = std::thread([this] {
+                dashboard_settings_worker_.run(settings_path());
+            });
+            return;
+        }
+#endif
+        auto* settings = vr::VRSettings();
+        if (settings->GetBool("driver_fht", "frame_settings"))
+            settings->SetBool("driver_fht", "frame_settings", false);
+    }
+
+#ifndef _WIN32
+    DashboardSettingsWorker dashboard_settings_worker_;
+    std::thread dashboard_settings_;
+    bool settings_dashboard_open_ = false;
+#endif
     bool on_frame_ = kBuiltForFrame;  // see kBuiltForFrame (runs_on in driver.txt)
     bool enabled_ = true;
     uint16_t port_ = wire::kDefaultPort;
@@ -2254,7 +2333,7 @@ private:
     }
     bool controllers_with_hands_ = true, yielding_[2] = {false, false}, own_held_[2] = {false, false};
     bool no_data_ = false, streaming_controllers_first_ = true;
-    bool ev_dash_ = true, st_known_ = false, st_dash_ = false;
+    bool dashboard_event_open_ = false, st_known_ = false, st_dash_ = false;
     int stream_state_[2] = {0, 0};
     int no_data_release_ms_ = 3000, handover_settle_ms_ = 500, stream_start_ms_ = 5000;
     bool stream_on_ = false;

@@ -197,6 +197,107 @@ struct Ui {
     }
 };
 
+// Hands have no scroll wheel, so the page scrolls by pressing on it and pulling, like a phone. A press is handed to
+// the page only once it's clear it isn't a drag: on letting go (as a click where it was pressed, so the laser's wobble
+// while pinching doesn't matter), or straight away on the scrollbar or when there's nothing to scroll. A flick keeps
+// the page moving for a moment.
+class DragScroll {
+public:
+    void move(Rml::Context* c, int x, int y, double t) {
+        if (state_ == State::Pending && std::abs(y - y0_) >= kStartPx) state_ = State::Dragging;
+        if (state_ == State::Dragging) {
+            set_top(c, top0_ - float(y - y0_));
+            samples_.push_back({t, float(y)});
+            while (samples_.size() > 2 && t - samples_.front().t > 0.2) samples_.erase(samples_.begin());
+            return;
+        }
+        c->ProcessMouseMove(x, y, 0);
+    }
+    void down(Rml::Context* c, int x, int y, double t) {
+        coast_ = 0;
+        c->ProcessMouseMove(x, y, 0);
+        Rml::ElementDocument* d = c->GetDocument(0);
+        if (!d || max_top(d) <= 0 || on_scrollbar(c->GetHoverElement())) {
+            c->ProcessMouseButtonDown(0, 0);
+            state_ = State::Passed;
+            return;
+        }
+        state_ = State::Pending;
+        x0_ = x, y0_ = y, top0_ = d->GetScrollTop();
+        samples_.assign(1, {t, float(y)});
+    }
+    void up(Rml::Context* c, int x, int y, double t) {
+        if (state_ == State::Pending) {  // a click, where it was pressed
+            c->ProcessMouseMove(x0_, y0_, 0);
+            c->ProcessMouseButtonDown(0, 0);
+            c->ProcessMouseButtonUp(0, 0);
+        } else if (state_ == State::Passed) {
+            c->ProcessMouseMove(x, y, 0);
+            c->ProcessMouseButtonUp(0, 0);
+        } else if (state_ == State::Dragging) {
+            // Flick speed from the pull before the last frames (letting go of a pinch jerks the laser).
+            float v = 0;
+            const Sample* a = nullptr;
+            const Sample* b = nullptr;
+            for (const Sample& s : samples_) {
+                if (t - s.t > 0.15) continue;
+                if (t - s.t < 0.03) break;
+                if (!a) a = &s;
+                b = &s;
+            }
+            if (a && b && b->t - a->t > 0.02) v = (b->y - a->y) / float(b->t - a->t);
+            coast_ = std::abs(v) > kFlickPxS ? std::clamp(-v, -kMaxPxS, kMaxPxS) : 0;
+            last_t_ = t;
+        }
+        state_ = State::Idle;
+    }
+    void leave(Rml::Context* c) {
+        state_ = State::Idle;
+        coast_ = 0;
+        c->ProcessMouseLeave();
+    }
+    // Keeps a flick going; true while the page moved.
+    bool tick(Rml::Context* c, double t) {
+        if (coast_ == 0) return false;
+        const float dt = float(std::min(0.05, t - last_t_));
+        last_t_ = t;
+        Rml::ElementDocument* d = c->GetDocument(0);
+        if (!d || !set_top(c, d->GetScrollTop() + coast_ * dt)) coast_ = 0;  // stopped at an end
+        coast_ *= std::exp(-dt / 0.35f);
+        if (std::abs(coast_) < 40) coast_ = 0;
+        return true;
+    }
+
+private:
+    enum class State { Idle, Pending, Dragging, Passed };
+    struct Sample {
+        double t;
+        float y;
+    };
+    static constexpr int kStartPx = 28;        // ~14 dp: a pinch's wobble stays a click
+    static constexpr float kFlickPxS = 300;    // slower than this when let go: no coasting
+    static constexpr float kMaxPxS = 6000;
+    static float max_top(Rml::ElementDocument* d) { return std::max(0.0f, d->GetScrollHeight() - d->GetClientHeight()); }
+    static bool on_scrollbar(Rml::Element* e) {
+        for (; e; e = e->GetParentNode())
+            if (e->GetTagName().rfind("scrollbar", 0) == 0) return true;
+        return false;
+    }
+    static bool set_top(Rml::Context* c, float top) {  // false: already at that end
+        Rml::ElementDocument* d = c->GetDocument(0);
+        if (!d) return false;
+        const float clamped = std::clamp(top, 0.0f, max_top(d));
+        const bool moved = std::abs(clamped - d->GetScrollTop()) > 0.5f;
+        d->SetScrollTop(clamped);
+        return moved;
+    }
+    State state_ = State::Idle;
+    int x0_ = 0, y0_ = 0;
+    float top0_ = 0, coast_ = 0;
+    double last_t_ = 0;
+    std::vector<Sample> samples_;
+};
+
 int run_preview(const std::string& out, const std::string& show, const std::string& assets, Paths paths) {
     paths.xrservice_settings.clear();  // previews don't read the headset's camera settings
     Gl gl;
@@ -249,6 +350,7 @@ int run_app(const std::string& assets, Paths paths, bool raw) {
     ov->SetOverlayFromFile(thumb, (assets + "/icon.png").c_str());
     ov->SetOverlayWidthInMeters(main, 2.25f);  // Pyrowave's size (Minty: a little small at 1.5 m)
     ov->SetOverlayInputMethod(main, vr::VROverlayInputMethod_Mouse);
+    ov->SetOverlayFlag(main, vr::VROverlayFlags_SendVRSmoothScrollEvents, true);  // a tab too tall for the window scrolls
 
     bool quit = false;
     Hooks hooks;
@@ -321,6 +423,7 @@ int run_app(const std::string& assets, Paths paths, bool raw) {
 
     bool dirty = false;
     double seen = now_s();
+    DragScroll drag;
     while (!quit) {
         vr::VREvent_t e;
         while (vr::VRSystem()->PollNextEvent(&e, sizeof(e)))
@@ -333,10 +436,15 @@ int run_app(const std::string& assets, Paths paths, bool raw) {
             // SteamVR's overlay mouse has y going up from the bottom edge; RmlUi's goes down from the top.
             const int x = static_cast<int>(e.data.mouse.x), y = static_cast<int>(ui.target.h - e.data.mouse.y);
             switch (e.eventType) {
-                case vr::VREvent_MouseMove: ui.ctx->ProcessMouseMove(x, y, 0); break;
-                case vr::VREvent_MouseButtonDown: ui.ctx->ProcessMouseMove(x, y, 0); ui.ctx->ProcessMouseButtonDown(0, 0); break;
-                case vr::VREvent_MouseButtonUp: ui.ctx->ProcessMouseMove(x, y, 0); ui.ctx->ProcessMouseButtonUp(0, 0); break;
-                case vr::VREvent_OverlayHidden: ui.ctx->ProcessMouseLeave(); break;
+                case vr::VREvent_MouseMove: drag.move(ui.ctx, x, y, now_s()); break;
+                case vr::VREvent_MouseButtonDown: drag.down(ui.ctx, x, y, now_s()); break;
+                case vr::VREvent_MouseButtonUp: drag.up(ui.ctx, x, y, now_s()); break;
+                case vr::VREvent_OverlayHidden: drag.leave(ui.ctx); break;
+                // The laser's scroll (thumbstick, trackpad or fist scroll): SteamVR's +y is up, RmlUi's wheel +y down.
+                case vr::VREvent_ScrollSmooth:
+                case vr::VREvent_ScrollDiscrete:
+                    ui.ctx->ProcessMouseWheel(Rml::Vector2f(0, -e.data.scroll.ydelta * 3.0f), 0);
+                    break;
                 default: break;
             }
         }
@@ -349,6 +457,7 @@ int run_app(const std::string& assets, Paths paths, bool raw) {
         }
         if (visible) {
             if (ui.page->tick(t)) dirty = true;
+            if (drag.tick(ui.ctx, t)) dirty = true;
             if (dirty) {
                 dirty = false;
                 submit();

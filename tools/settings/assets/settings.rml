@@ -4,7 +4,8 @@
 	<link type="text/rcss" href="app.rcss"/>
 	<style>
 		/* Pyrowave Link's overlay layout (overlay.rml), with choices and a confirm prompt added. */
-		body { background-color: #0b0b0f; }
+		/* A tab taller than the window (900 dp at most) scrolls: the laser's scroll, or drag its bar. */
+		body { background-color: #0b0b0f; overflow-y: auto; }
 		#root { position: relative; padding: 28dp 32dp; box-sizing: border-box; background-color: #0b0b0f; width: 100%; }
 		#top { justify-content: space-between; margin-bottom: 20dp; }
 		#top .mark { width: 40dp; height: 40dp; border-radius: 12dp; margin-right: 14dp; background-color: #4fe0c8; }

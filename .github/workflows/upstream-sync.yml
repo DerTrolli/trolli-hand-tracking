@@ -27,6 +27,18 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: sync-report, path: integrated-out/ }
+      - name: Watch tracked upstream pull requests
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          grep -v '^#' tools/sync/watched-prs.txt | while read -r num sha branch; do
+            [ -n "$num" ] || continue
+            now=$(git ls-remote https://github.com/Minty245/UmeFrame.git "refs/pull/$num/head" | cut -f1)
+            [ -n "$now" ] && [ "$now" != "$sha" ] || continue
+            title="Upstream PR $num moved: re-port $branch"
+            n=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+            body="Upstream UmeFrame PR $num head changed: $sha -> $now. Re-port branch $branch, then update tools/sync/watched-prs.txt."
+            if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "$title" --body "$body"; fi
+          done
       - name: Open or update the "port needed" issue
         if: steps.sync.outputs.status == 'conflict' || steps.sync.outputs.status == 'build-failed'
         env: { GH_TOKEN: '${{ github.token }}' }

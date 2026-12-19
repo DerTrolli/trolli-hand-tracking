@@ -272,6 +272,9 @@ DashboardSettings DashboardSettings::from(const Config& c) {
     s.palm_angle_deg = static_cast<float>(c.get_double("dashboard_palm_angle_deg", s.palm_angle_deg));
     s.min_openness = static_cast<float>(c.get_double("dashboard_min_openness", s.min_openness));
     s.hold_ms = std::max(0, c.get_int("dashboard_hold_ms", s.hold_ms));
+    s.arm_ms = std::max(0, c.get_int("dashboard_arm_ms", s.arm_ms));
+    s.flip_deg = static_cast<float>(c.get_double("dashboard_flip_deg", s.flip_deg));
+    s.flip_block_ms = std::max(0, c.get_int("dashboard_flip_block_ms", s.flip_block_ms));
     return s;
 }
 
@@ -305,16 +308,32 @@ bool DashboardGesture::update(const HandState& hand, const Pose& head, const Pin
         reset();
         return false;
     }
+    // Palm flip guard: on the Frame's IR cameras a hand whose back faces you is sometimes fitted palm-first for a
+    // moment (the two look alike in grayscale), and a click pinch then opened the dashboard (2026-12-14). A real turn
+    // takes a few frames; a flip jumps most of the way between two frames.
+    const int64_t t = hand.timestamp_ns;
+    Vec3 normal = -rotate(hand.rot(Joint::Palm), {0, 1, 0});
+    if (s_.flip_deg > 0 && have_normal_ && t > last_ts_ && t - last_ts_ < 100'000'000 &&
+        dot(normal, last_normal_) < std::cos(s_.flip_deg * 3.14159265f / 180.0f)) {
+        ++flips_;
+        blocked_until_ = t + int64_t(s_.flip_block_ms) * 1000000;
+    }
+    have_normal_ = true;
+    last_normal_ = normal;
+    last_ts_ = t;
     // While holding the pinch, allow 10 degrees more so a small wobble doesn't cancel it.
     float angle = s_.palm_angle_deg + (holding_ ? 10.0f : 0.0f);
     bool facing = palm_faces(hand, head, angle);
     // Openness only gates arming; once you start pinching, the hand naturally closes a little.
-    armed_ = facing && (holding_ || openness(hand) >= s_.min_openness);
+    bool was_armed = armed_;
+    armed_ = facing && (holding_ || openness(hand) >= s_.min_openness) && (holding_ || t >= blocked_until_);
     if (!armed_) {
         holding_ = false;
         fired_ = false;
+        armed_since_ = -1;
         return false;
     }
+    if (!was_armed || armed_since_ < 0) armed_since_ = t;
     if (!pinch.click) {
         holding_ = false;
         fired_ = false;
@@ -322,6 +341,7 @@ bool DashboardGesture::update(const HandState& hand, const Pose& head, const Pin
     }
     if (!holding_) {
         if (!pinch.pressed) return false;  // the pinch must start while armed
+        if (t - armed_since_ < int64_t(s_.arm_ms) * 1000000) return false;  // ...and after the palm settled
         holding_ = true;
         hold_start_ = hand.timestamp_ns;
     }

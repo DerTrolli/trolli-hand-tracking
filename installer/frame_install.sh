@@ -373,6 +373,7 @@ install|install-prebuilt)
     for t in fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
         [ -f "$BUILD/$t" ] && cp "$BUILD/$t" "$ROOT/bin/"
     done
+    [ -f "$BUILD/fht_hmx_bench" ] && cp "$BUILD/fht_hmx_bench" "$ROOT/bin/"
     if [ -f "$BUILD/fht_camtest" ]; then
         # fht_handview runs whenever SteamVR does (the driver starts it), so it and the libopenvr_api.so it has loaded
         # are copied to a temp name and renamed into place: copying over them fails ("Text file busy") or breaks the

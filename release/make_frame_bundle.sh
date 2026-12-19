@@ -29,6 +29,7 @@ for f in fht-trackerd fht_fakehand fht_calib_show fht_camtap_dump libfht_camtap.
          fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
     [ -f "$BUILD/$f" ] && cp "$BUILD/$f" "$B/build/"
 done
+[ -f "$BUILD/fht_hmx_bench" ] && cp "$BUILD/fht_hmx_bench" "$B/build/"   # NPU benchmark (cdsp_hmx)
 [ -d "$BUILD/fht_settings_assets" ] && cp -r "$BUILD/fht_settings_assets" "$B/build/"  # the settings page (fonts: OFL, inside)
 for f in "$B"/build/fht* ; do
     [ -f "$f" ] && file "$f" | grep -q ELF && patchelf --set-rpath '$ORIGIN:$ORIGIN/../onnxruntime/lib' "$f"
@@ -45,6 +46,10 @@ cp -r "$REPO/installer/systemd" "$B/src/installer/"
 cp "$REPO/installer/frame_install.sh" "$REPO/installer/conf_merge.py" "$B/src/installer/"
 cp "$REPO/config/handtracking.example.conf" "$B/src/config/"
 cp "$REPO/drivers/steamvr/driver.example.txt" "$B/src/drivers/steamvr/"
+# NPU (cdsp_hmx): the Hexagon kernel source and the setup script, which compiles and enables it on the Frame (off by default)
+if [ -f "$REPO/tools/cdsp_hmx_setup.sh" ]; then
+    mkdir -p "$B/src/src"; cp -r "$REPO/src/cdsp" "$B/src/src/"; cp "$REPO/tools/cdsp_hmx_setup.sh" "$B/src/tools/"
+fi
 for f in frame_cams.sh frame_cam4_test.sh frame_calib_probe.sh fast_hands.sh camera_switch.sh; do cp "$REPO/tools/$f" "$B/src/tools/"; done
 # The model build scripts, for building the models on the Frame itself (frame_install.sh --build-models; no PC)
 cp "$REPO/requirements.txt" "$B/src/"

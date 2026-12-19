@@ -30,6 +30,10 @@ case "$cmd" in
     else
       echo "UmeFrame HMX drop-in: DISABLED"
     fi
+    if [ -f "$DROPIN_FILE" ]; then
+      if [ -L "$OUT_DIR/cdsp_sm8650.mbn" ]; then echo "Patched firmware: STALE (guard fell back to stock; run enable again)"
+      else echo "Patched firmware: present ($(sha256sum "$OUT_DIR/cdsp_sm8650.mbn" | cut -c1-12))"; fi
+    fi
     echo "dsp_service: $(systemctl is-active dsp_service || true)"
     ;;
 
@@ -85,6 +89,7 @@ EOF
     ld.lld --oformat=binary -T "$WORK/patch.ld" -e _p -o "$WORK/patch.bin" "$WORK/patch.o"
 
     mkdir -p "$OUT_DIR"
+    [ -L "$OUT_DIR/cdsp_sm8650.mbn" ] && unlink "$OUT_DIR/cdsp_sm8650.mbn"   # the guard's link to the stock file: never write through it
     python3 - "$STOCK_CDSP" "$WORK/patch.bin" "$WORK/hmx_kernel.bin" "$OUT_DIR/cdsp_sm8650.mbn" << 'PY'
 import sys
 stock, patch_p, kern_p, out_p = sys.argv[1:5]
@@ -102,10 +107,26 @@ PY
     ln -sf "$STOCK_ADSP" "$OUT_DIR/adsp_sm8650.mbn"
     chmod 755 "$OUT_DIR" "$OUT_DIR/cdsp_sm8650.mbn"
 
+    # Boot guard: runs before every dsp_service start. If Valve's firmware changed (SteamOS update), the patched copy is
+    # stale, so the work folder is pointed back at the stock file and dsp_service runs unpatched (the tracker then falls
+    # back to the CPU by itself). Re-run "enable" after the update to patch the new firmware.
+    cat << EOF > "$OUT_DIR/guard.sh"
+#!/bin/sh
+STOCK="$STOCK_CDSP"; WANT="$EXPECTED_SHA256"; OUT="$OUT_DIR"
+have=\$(sha256sum "\$STOCK" 2>/dev/null | cut -d' ' -f1)
+if [ "\$have" != "\$WANT" ]; then
+  ln -sf "\$STOCK" "\$OUT/cdsp_sm8650.mbn"
+  logger -t umeframe-hmx "firmware hash changed: running stock dsp_service firmware (NPU off); run cdsp_hmx_setup.sh enable again"
+fi
+exit 0
+EOF
+    chmod 755 "$OUT_DIR/guard.sh"
+
     mkdir -p "$DROPIN_DIR"
     cat << EOF > "$DROPIN_FILE"
 [Service]
 WorkingDirectory=$OUT_DIR
+ExecStartPre=+$OUT_DIR/guard.sh
 ExecStart=
 ExecStart=$STOCK_DIR/dsp_service
 EOF

@@ -45,12 +45,22 @@ Backbone::~Backbone() = default;
 bool Backbone::load(const std::string& files, Precision precision, int threads, std::string& error) {
     if (precision == Precision::CdspHmx) {
         auto c = std::make_unique<CdspHmxBackbone>();
-        if (!c->load(files, error)) return false;
-        impl_->cdsp = std::move(c);
-        impl_->files = files;
-        impl_->threads_req = threads;
-        impl_->cdsp_fails = 0;
-        return true;
+        std::string ce;
+        if (c->load(files, ce)) {
+            impl_->cdsp = std::move(c);
+            impl_->files = files;
+            impl_->threads_req = threads;
+            impl_->cdsp_fails = 0;
+            return true;
+        }
+#ifdef FHT_WITH_NCNN
+        // NPU not usable (stock firmware after an update, no setup, DSP busy): carry on in ncnn, not in plain ONNX.
+        std::fprintf(stderr, "fht-trackerd: cdsp_hmx unavailable (%s); using ncnn_fp16\n", ce.c_str());
+        return load(files, Precision::Fp16, threads, error);
+#else
+        error = ce;
+        return false;
+#endif
     }
 #ifdef FHT_WITH_NCNN
     impl_->cdsp.reset();

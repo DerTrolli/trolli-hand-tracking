@@ -241,6 +241,7 @@ static void test_dashboard() {
     DashboardSettings s;
     s.hand = 0;  // left
     s.hold_ms = 100;
+    s.arm_ms = 0;  // this part checks arming and the hold; test_dashboard_false_pinch covers arm_ms and flips
     DashboardGesture g(s);
     PinchSettings ps;
     ps.debounce_ms = 0;
@@ -282,6 +283,112 @@ static void test_dashboard() {
     DashboardGesture g2(s);
     CHECK(!g2.update(r, head, PinchResult{1, true, true, false}));
     CHECK(!g2.armed());
+}
+
+// The Frame's false dashboard opens (2026-12-14): the back of the hand faces you, the tracker flips the palm towards
+// you for a moment, and a click pinch at that moment opened the dashboard.
+static void test_dashboard_false_pinch() {
+    DashboardSettings s;
+    s.hand = 2;
+    s.hold_ms = 100;
+    s.arm_ms = 300;  // flip 100 deg / 700 ms: the defaults
+    Pose head;
+    PinchSettings ps;
+    ps.debounce_ms = 0;
+    const float pi = 3.14159265f;
+    auto palm_rot = [&](HandState& h, float deg) {  // 0 = palm down, -90 = palm towards the eyes, +90 = back to the eyes
+        float a = deg * pi / 180.0f / 2;
+        h.joints[static_cast<int>(Joint::Palm)].pose.orientation = {std::cos(a), std::sin(a), 0, 0};
+    };
+    auto open_hand = [&](int64_t t, float deg) {
+        HandState h = flat_hand(Side::Right, {0, 0, -0.4f}, 0);
+        h.timestamp_ns = t;
+        palm_rot(h, deg);
+        return h;
+    };
+    const int64_t ms = 1'000'000;
+
+    // 1. Back of the hand towards you, flips to palm-towards-you and pinches on the same frame: no dashboard.
+    {
+        DashboardGesture g(s);
+        PinchDetector pinch(ps);
+        int fires = 0;
+        for (int i = 0; i < 20; ++i) {
+            HandState h = open_hand(i * 11 * ms, 90);
+            if (g.update(h, head, pinch.update(h))) ++fires;
+        }
+        for (int i = 20; i < 60; ++i) {  // flipped and pinching for 440 ms
+            HandState h = open_hand(i * 11 * ms, -90);
+            make_pinch(h);
+            if (g.update(h, head, pinch.update(h))) ++fires;
+        }
+        CHECK(fires == 0);
+        CHECK(g.flips() == 1);
+    }
+    // 2. Same flip, then the pinch 200 ms later (still inside the block): no dashboard either.
+    {
+        DashboardGesture g(s);
+        PinchDetector pinch(ps);
+        int fires = 0;
+        for (int i = 0; i < 20; ++i) {
+            HandState h = open_hand(i * 11 * ms, 90);
+            g.update(h, head, pinch.update(h));
+        }
+        for (int i = 20; i < 80; ++i) {
+            HandState h = open_hand(i * 11 * ms, -90);
+            if (i >= 38) make_pinch(h);
+            if (g.update(h, head, pinch.update(h))) ++fires;
+        }
+        CHECK(fires == 0);
+    }
+    // 3. A real turn (about 90 deg over 330 ms), palm held towards you, then a pinch 400 ms later: fires once.
+    {
+        DashboardGesture g(s);
+        PinchDetector pinch(ps);
+        int fires = 0, i = 0;
+        for (; i < 30; ++i) {
+            HandState h = open_hand(i * 11 * ms, 0 - 3.0f * i);  // palm down -> towards you
+            if (g.update(h, head, pinch.update(h))) ++fires;
+        }
+        for (int k = 0; k < 36; ++k, ++i) {  // 400 ms facing you
+            HandState h = open_hand(i * 11 * ms, -90);
+            if (g.update(h, head, pinch.update(h))) ++fires;
+        }
+        CHECK(g.armed());
+        for (int k = 0; k < 20; ++k, ++i) {
+            HandState h = open_hand(i * 11 * ms, -90);
+            make_pinch(h);
+            if (g.update(h, head, pinch.update(h))) ++fires;
+        }
+        CHECK(fires == 1);
+        CHECK(g.flips() == 0);
+    }
+    // 4. A real turn but pinching right away (under arm_ms): no dashboard; letting go and pinching again later works.
+    {
+        DashboardGesture g(s);
+        PinchDetector pinch(ps);
+        int fires = 0, i = 0;
+        for (; i < 30; ++i) {
+            HandState h = open_hand(i * 11 * ms, 0 - 3.0f * i);
+            g.update(h, head, pinch.update(h));
+        }
+        for (int k = 0; k < 20; ++k, ++i) {  // pinch 0-220 ms after facing
+            HandState h = open_hand(i * 11 * ms, -90);
+            if (k >= 2) make_pinch(h);
+            if (g.update(h, head, pinch.update(h))) ++fires;
+        }
+        CHECK(fires == 0);
+        for (int k = 0; k < 20; ++k, ++i) {  // let go
+            HandState h = open_hand(i * 11 * ms, -90);
+            g.update(h, head, pinch.update(h));
+        }
+        for (int k = 0; k < 20; ++k, ++i) {  // pinch again, now well after arming
+            HandState h = open_hand(i * 11 * ms, -90);
+            make_pinch(h);
+            if (g.update(h, head, pinch.update(h))) ++fires;
+        }
+        CHECK(fires == 1);
+    }
 }
 
 static void test_one_euro() {
@@ -931,7 +1038,8 @@ static void test_processor_dashboard() {
     bool system_seen = false, armed_seen = false, index_click_seen = false, recenter_seen = false;
     for (int i = 0; i < 120; ++i) {
         int64_t t = i * 11'111'111LL;
-        float pinch = i < 20 || i >= 70 ? 0.0f : 1.0f;  // held ~0.55 s: the dashboard opens on letting go
+        // Palm shown first, pinch from 0.33 s (dashboard_arm_ms 300), held ~0.55 s: the dashboard opens on letting go.
+        float pinch = i < 30 || i >= 80 ? 0.0f : 1.0f;
         HandFrame f = proc.process(make_synthetic_hand(Side::Left, lp, {pinch, 0.1f}, t), head);
         system_seen |= (f.buttons & wire::kSystem) != 0;
         armed_seen |= (f.buttons & wire::kDashboardArmed) != 0;
@@ -950,7 +1058,7 @@ static void test_processor_dashboard() {
     bool recenter_end = false;
     for (int i = 0; i < 200; ++i) {
         int64_t t = i * 11'111'111LL;
-        float pinch = i < 20 || i >= 180 ? 0.0f : 1.0f;
+        float pinch = i < 30 || i >= 180 ? 0.0f : 1.0f;
         HandFrame f = proc3.process(make_synthetic_hand(Side::Left, lp, {pinch, 0.1f}, t), head);
         system_seen |= (f.buttons & wire::kSystem) != 0;
         if (i == 175) recenter_end = (f.gestures & wire::kRecenterHeld) != 0;
@@ -2030,6 +2138,7 @@ int main() {
     test_meta_pinch();
     test_aim();
     test_dashboard();
+    test_dashboard_false_pinch();
     test_one_euro();
     test_synthetic_hand();
     test_skeleton();

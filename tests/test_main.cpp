@@ -15,6 +15,7 @@
 #include "gestures/velocity_one_euro.h"
 #include "backends/backend.h"
 #include "backends/mediapipe/hand_fusion.h"
+#include "backends/umetrack/hand_motion_filter.h"
 #include "backends/umetrack/ume_geometry.h"
 #include "common/camera_model.h"
 #include "common/frame_calibration.h"
@@ -25,6 +26,7 @@
 #include "daemon/media_topology.h"
 #include "output/controller_handover.h"
 #include "output/display_velocity.h"
+#include "output/hand_reconstructor.h"
 #include "output/hand_processor.h"
 #include "output/sender_clock.h"
 #include "output/packet.h"
@@ -2046,6 +2048,239 @@ static void test_camtap_stride() {
     CHECK(camtap::luma_stride(b) == 1056);
 }
 
+// The display-time reconstructor, fed a simulated stream: 90 Hz hand samples that arrive 25 ms after capture, shown
+// on a 120 Hz display that asks for the hand 20 ms ahead. Checks what PR #20 promises rather than exact numbers.
+static void test_hand_reconstructor() {
+    using namespace upsampler;
+    const int64_t frame = 11'111'111, display = 8'333'333, arrive = 25'000'000, ahead = 20'000'000;
+    const double speed = 0.5, spin = 2.0;  // m/s along x, rad/s about y
+    auto body_at = [&](int64_t t) {
+        Body b;
+        b.position = {speed * t * 1e-9, 0, 0};
+        b.rotation = exp_rotation({0, spin * t * 1e-9, 0});
+        return b;
+    };
+    auto sample_at = [&](int64_t t) {
+        Sample s;
+        s.t_ns = t;
+        s.pose = body_at(t);
+        s.v = {speed, 0, 0};
+        s.w = {0, spin, 0};
+        return s;
+    };
+    // Runs `seconds` of the stream and returns the last few shown poses with their display times and leads.
+    struct Shown { int64_t t; Body body; double lead; };
+    auto run = [&](HandReconstructor& r, double seconds) {
+        std::vector<Shown> shown;
+        int64_t next_sample = 0, latest = -1;
+        for (int64_t now = 0; now < static_cast<int64_t>(seconds * 1e9); now += display) {
+            while (next_sample + arrive <= now) {
+                CHECK(r.on_sample(sample_at(next_sample)));
+                latest = next_sample;
+                next_sample += frame;
+            }
+            if (latest < 0) continue;
+            const int64_t t = now + ahead;
+            if (auto b = r.query(t)) shown.push_back({t, *b, (t - latest) * 1e-9});
+        }
+        return shown;
+    };
+
+    // Moving hand at 0%, 50% and 100% prediction: the hand is shown as it was `lag` seconds before display time,
+    // where lag goes from the whole delay (base: the largest recent lead) at 0% to 15 ms at 100%.
+    for (const double strength : {0.0, 0.5, 1.0}) {
+        HandReconstructor r;
+        r.set_prediction_strength(strength);
+        const auto shown = run(r, 3.0);
+        CHECK(shown.size() > 300);
+        double base = 0;
+        for (size_t i = shown.size() - 7; i < shown.size(); ++i) base = std::max(base, shown[i].lead);
+        const double lag = base - strength * (base - 0.015);
+        const auto& last = shown.back();
+        CHECK_NEAR(last.body.position.x, speed * (last.t * 1e-9 - lag), 0.0005);
+        const Quatd want = exp_rotation({0, spin * (last.t * 1e-9 - lag), 0});
+        CHECK(norm(rotvec(conj(want) * last.body.rotation)) < 0.002);
+        // Smooth on a display faster than the samples: every displayed frame moves by the same step (no 90/120 Hz
+        // judder, which shows up as alternating short and long steps).
+        for (size_t i = shown.size() - 24; i < shown.size(); ++i) {
+            const double step = shown[i].body.position.x - shown[i - 1].body.position.x;
+            CHECK_NEAR(step, speed * display * 1e-9, 0.0001);
+        }
+    }
+
+    // A still hand stays exactly where it is, joints included, whatever the prediction strength.
+    {
+        HandReconstructor r;
+        r.set_prediction_strength(1.0);
+        Sample s;
+        s.pose.position = {0.1, -0.2, -0.3};
+        s.pose.rotation = exp_rotation({0.3, 0.2, 0.1});
+        s.pose.locals[7] = exp_rotation({0.4, 0, 0});
+        std::optional<Body> b;
+        for (int i = 0; i < 90; ++i) {
+            s.t_ns = i * frame;
+            CHECK(r.on_sample(s));
+            b = r.query(s.t_ns + 45'000'000);
+        }
+        CHECK(b.has_value());
+        CHECK(norm(b->position - s.pose.position) < 1e-6);
+        CHECK(norm(rotvec(conj(s.pose.rotation) * b->rotation)) < 1e-6);
+        CHECK(norm(rotvec(conj(s.pose.locals[7]) * b->locals[7])) < 1e-6);
+    }
+
+    // No hand before the first sample, after untracked(), or after a reset; the first sample after any of them is
+    // shown as measured, with nothing carried over from the old motion.
+    {
+        HandReconstructor r;
+        CHECK(!r.query(0).has_value());
+        run(r, 1.0);
+        r.untracked();
+        CHECK(!r.query(2'000'000'000).has_value());
+        auto s = sample_at(2'000'000'000);
+        CHECK(r.on_sample(s));
+        auto b = r.query(s.t_ns + 45'000'000);
+        CHECK(b.has_value() && norm(b->position - s.pose.position) < 1e-9);
+    }
+
+    // A gap in the samples (over 80 ms) restarts the same way: the hand jumps to where it is now instead of
+    // sliding there along a stale segment.
+    {
+        HandReconstructor r;
+        r.set_prediction_strength(1.0);
+        for (int i = 0; i < 30; ++i) {
+            CHECK(r.on_sample(sample_at(i * frame)));
+            r.query(i * frame + 45'000'000);
+        }
+        auto s = sample_at(29 * frame + 100'000'000);
+        s.pose.position = {1.0, 0, 0};
+        CHECK(r.on_sample(s));
+        auto b = r.query(s.t_ns + 45'000'000);
+        CHECK(b.has_value() && norm(b->position - s.pose.position) < 1e-9);
+    }
+
+    // Old or repeated samples are refused.
+    {
+        HandReconstructor r;
+        CHECK(r.on_sample(sample_at(10 * frame)));
+        CHECK(!r.on_sample(sample_at(10 * frame)));
+        CHECK(!r.on_sample(sample_at(9 * frame)));
+    }
+
+    // When samples stop coming, prediction stops at 100 ms past the last one: the hand freezes instead of flying off.
+    {
+        HandReconstructor r;
+        r.set_prediction_strength(1.0);
+        int64_t t = 0;
+        for (int i = 0; i < 60; ++i, t = i * frame) {
+            CHECK(r.on_sample(sample_at(t)));
+            r.query(t + 45'000'000);
+        }
+        const int64_t last = 59 * frame;
+        const auto at120 = r.query(last + 120'000'000);
+        const auto at150 = r.query(last + 150'000'000);
+        CHECK(at120.has_value() && at150.has_value());
+        CHECK(norm(at150->position - at120->position) < 1e-4);
+        CHECK(at150->position.x < speed * (last * 1e-9 + 0.1) + 1e-6);
+    }
+
+    // A finger joint already at its limit (tau 0) isn't predicted past it; one with room (no limit) is.
+    {
+        HandReconstructor r;
+        r.set_prediction_strength(1.0);
+        Sample s;
+        s.joint_rates[7] = {3, 0, 0};
+        s.joint_rates[8] = {3, 0, 0};
+        s.tau_ms[7] = 0;
+        std::optional<Body> b;
+        for (int i = 0; i < 90; ++i) {
+            s.t_ns = i * frame;
+            CHECK(r.on_sample(s));
+            b = r.query(s.t_ns + 45'000'000);
+        }
+        CHECK(b.has_value());
+        CHECK(norm(rotvec(b->locals[7])) < 1e-6);
+        CHECK(norm(rotvec(b->locals[8])) > 0.02);
+    }
+}
+
+// The tracker-side motion filter (smooths UmeTrack's measured pose and estimates its velocities).
+static void test_hand_motion_filter() {
+    using namespace hand_motion;
+    using upsampler::Preset;
+    using upsampler::Vec3d;
+    const int64_t frame = 11'111'111;
+    auto moving = [&](int i, double speed, double spin, double bend) {
+        MotionPose p;
+        p.pos = {speed * i * frame * 1e-9, 0, 0};
+        p.rot = upsampler::exp_rotation({0, spin * i * frame * 1e-9, 0});
+        p.angles.fill(bend * i * frame * 1e-9);
+        return p;
+    };
+
+    // A still hand: passed through unchanged, no velocity.
+    {
+        HandMotionFilter f;
+        std::optional<MotionSample> s;
+        for (int i = 0; i < 60; ++i) s = f.add(i * frame, moving(10, 0, 0, 0), Preset::Vr);
+        CHECK(s.has_value() && s->tracked && !s->restart);
+        CHECK(upsampler::norm(s->pose.pos - moving(10, 0, 0, 0).pos) < 1e-9);
+        CHECK(upsampler::norm(s->velocity) < 1e-9 && upsampler::norm(s->angular_velocity) < 1e-9);
+    }
+
+    // Steady motion: the velocities settle on the true ones and the smoothed pose stays close behind.
+    {
+        HandMotionFilter f;
+        std::optional<MotionSample> s;
+        for (int i = 0; i < 90; ++i) s = f.add(i * frame, moving(i, 0.5, 2.0, 1.0), Preset::Vr);
+        CHECK_NEAR(s->velocity.x, 0.5, 0.01);
+        CHECK_NEAR(s->angular_velocity.y, 2.0, 0.04);
+        CHECK_NEAR(s->angle_rates[3], 1.0, 0.02);
+        CHECK(std::fabs(s->pose.pos.x - moving(89, 0.5, 0, 0).pos.x) < 0.005);
+    }
+
+    // Speeds past the preset's caps are sent at the cap (3.5 m/s, 8 rad/s, 8 rad/s per joint for VR).
+    {
+        HandMotionFilter f;
+        std::optional<MotionSample> s;
+        for (int i = 0; i < 60; ++i) s = f.add(i * frame, moving(i, 6.0, 12.0, 20.0), Preset::Vr);
+        CHECK_NEAR(upsampler::norm(s->velocity), 3.5, 1e-3);
+        CHECK_NEAR(upsampler::norm(s->angular_velocity), 8.0, 1e-3);
+        CHECK_NEAR(s->angle_rates[3], 8.0, 1e-9);
+    }
+
+    // Jitter on a still hand is calmed: deterministic +-1 mm noise comes out with well under half its spread.
+    {
+        HandMotionFilter f;
+        uint32_t seed = 12345;
+        auto noise = [&] { seed = seed * 1664525u + 1013904223u; return ((seed >> 8) / double(1 << 24) - 0.5) * 0.002; };
+        double in_sq = 0, out_sq = 0;
+        int n = 0;
+        for (int i = 0; i < 300; ++i) {
+            MotionPose p;
+            p.pos = {noise(), noise(), noise()};
+            auto s = f.add(i * frame, p, Preset::Vr);
+            if (i < 60) continue;
+            in_sq += upsampler::dot(p.pos, p.pos);
+            out_sq += upsampler::dot(s->pose.pos, s->pose.pos);
+            ++n;
+        }
+        CHECK(std::sqrt(out_sq / n) < 0.5 * std::sqrt(in_sq / n));
+    }
+
+    // A repeated timestamp gives nothing; a gap over 80 ms or a preset change starts over (restart, no velocity).
+    {
+        HandMotionFilter f;
+        for (int i = 0; i < 30; ++i) f.add(i * frame, moving(i, 0.5, 0, 0), Preset::Vr);
+        CHECK(!f.add(29 * frame, moving(29, 0.5, 0, 0), Preset::Vr).has_value());
+        CHECK(!f.has_gap(30 * frame) && f.has_gap(29 * frame + 81'000'000));
+        auto s = f.add(29 * frame + 100'000'000, moving(40, 0.5, 0, 0), Preset::Vr);
+        CHECK(s.has_value() && s->restart && upsampler::norm(s->velocity) == 0);
+        for (int i = 41; i < 60; ++i) f.add(29 * frame + 100'000'000 + (i - 40) * frame, moving(i, 0.5, 0, 0), Preset::Vr);
+        s = f.add(29 * frame + 100'000'000 + 20 * frame, moving(60, 0.5, 0, 0), Preset::Fmm);
+        CHECK(s.has_value() && s->restart && upsampler::norm(s->velocity) == 0);
+    }
+}
+
 static void test_display_velocity() {
     using upsampler::Quatd;
     using upsampler::Vec3d;
@@ -2116,6 +2351,8 @@ int main() {
     test_aim();
     test_dashboard();
     test_one_euro();
+    test_hand_reconstructor();
+    test_hand_motion_filter();
     test_display_velocity();
     test_synthetic_hand();
     test_skeleton();

@@ -1,0 +1,55 @@
+# Daily: when UmeFrame (Minty245/UmeFrame) or one of our feature branches moved, build trolli/integrated = upstream main
+# + all our feature branches (tools/sync/features.txt), build and test it, and open an issue when a feature no longer
+# merges or the build breaks, so it gets ported. Never changes main or the feature branches.
+# (A schedule only runs from the default branch: this file has to be on main.)
+name: Upstream sync
+on:
+  schedule: [{ cron: '17 5 * * *' }]
+  workflow_dispatch:
+    inputs:
+      force: { description: 'rebuild even if nothing moved', type: boolean, default: false }
+permissions:
+  contents: write
+  issues: write
+jobs:
+  sync:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, ref: main }
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ ninja-build libfreetype-dev libegl-dev
+      - name: Build trolli/integrated
+        id: sync
+        run: |
+          tools/sync/sync.sh ${{ inputs.force && '--force' || '' }}
+          echo "status=$(cat integrated-out/sync-status.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: sync-report, path: integrated-out/ }
+      - name: Watch tracked upstream pull requests
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          grep -v '^#' tools/sync/watched-prs.txt | while read -r num sha branch; do
+            [ -n "$num" ] || continue
+            now=$(git ls-remote https://github.com/Minty245/UmeFrame.git "refs/pull/$num/head" | cut -f1)
+            [ -n "$now" ] && [ "$now" != "$sha" ] || continue
+            title="Upstream PR $num moved: re-port $branch"
+            n=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+            body="Upstream UmeFrame PR $num head changed: $sha -> $now. Re-port branch $branch, then update tools/sync/watched-prs.txt."
+            if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "$title" --body "$body"; fi
+          done
+      - name: Open or update the "port needed" issue
+        if: steps.sync.outputs.status == 'conflict' || steps.sync.outputs.status == 'build-failed'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          title="Upstream sync: port needed"
+          n=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          if [ -n "$n" ]; then gh issue comment "$n" --body-file integrated-out/sync-report.md
+          else gh issue create --title "$title" --body-file integrated-out/sync-report.md; fi
+      - name: Close the issue when everything merges and builds again
+        if: steps.sync.outputs.status == 'ok'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          n=$(gh issue list --state open --search '"Upstream sync: port needed" in:title' --json number --jq '.[0].number')
+          [ -z "$n" ] || gh issue close "$n" --comment "Everything merges and builds again on the latest upstream. $(head -1 integrated-out/sync-report.md)"

@@ -1,0 +1,2 @@
+# Upstream PRs we track: "<number> <head sha we ported> <our branch>". The daily sync opens an issue when a head moves.
+14 13041cc68a8ed909608df49b945d80094e0ee4c2 claude/trial-npu-pr14

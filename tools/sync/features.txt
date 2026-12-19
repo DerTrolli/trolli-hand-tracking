@@ -1,0 +1,9 @@
+# Our changes on top of UmeFrame (Minty245/UmeFrame), in the order they are merged into trolli/integrated.
+# One branch per line; a branch that does not exist (yet) is skipped. All six ports and the NPU backbone are in.
+claude/project-thread-6y1xwi
+claude/port-0006-guide-hands
+claude/port-0004-menu-pinch
+claude/port-0007-hand-finder
+claude/port-gaze-select
+claude/port-touch
+claude/trial-npu-pr14

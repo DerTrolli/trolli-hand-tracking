@@ -117,7 +117,7 @@ def report(steps):
                 out.append(f"  {src} finds tried: {ok} became hands, {refused} refused by the landmark check{mid}, "
                            f"{skipped} skipped (refused there moments ago)")
         if s["added"] or s["assisted"]:
-            out.append(f"  assist: side set on {s['assisted']} hands, {s['added']} hands found only by ours")
+            out.append(f"  {'/'.join(sorted(s['mode']))}: side set on {s['assisted']} hands, {s['added']} hands found only by ours")
     return "\n".join(out)
 
 

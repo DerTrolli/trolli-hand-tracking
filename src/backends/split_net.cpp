@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <future>
 #include <mutex>
@@ -25,6 +26,9 @@ bool Backbone::precision_of(const std::string& mode, Precision& p) {
 
 struct Backbone::Impl {
     std::unique_ptr<CdspHmxBackbone> cdsp;
+    std::string files;     // what load() got, to reload in ncnn if the NPU keeps failing
+    int threads_req = 1;
+    int cdsp_fails = 0;    // consecutive failed NPU runs
 #ifdef FHT_WITH_NCNN
     ncnn::Net net;
     int threads = 1;
@@ -43,6 +47,9 @@ bool Backbone::load(const std::string& files, Precision precision, int threads, 
         auto c = std::make_unique<CdspHmxBackbone>();
         if (!c->load(files, error)) return false;
         impl_->cdsp = std::move(c);
+        impl_->files = files;
+        impl_->threads_req = threads;
+        impl_->cdsp_fails = 0;
         return true;
     }
 #ifdef FHT_WITH_NCNN
@@ -79,7 +86,28 @@ bool Backbone::load(const std::string& files, Precision precision, int threads, 
 }
 
 bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error, const bool* active) {
-    if (impl_->cdsp) return impl_->cdsp->run(crops, n, h, w, features, error);
+    if (impl_->cdsp) {
+        // The NPU path runs every slot (the empty-slot mask is only a CPU saving). After 3 failed runs in a row it is
+        // dropped for good and the backbone reloads in ncnn (fp16 on the same files), so tracking carries on.
+        if (impl_->cdsp->run(crops, n, h, w, features, error)) {
+            impl_->cdsp_fails = 0;
+            return true;
+        }
+        if (++impl_->cdsp_fails < 3) return false;
+#ifdef FHT_WITH_NCNN
+        std::fprintf(stderr, "fht-trackerd: cdsp_hmx failed 3 times in a row (%s); switching this backbone to ncnn_fp16\n",
+                     error.c_str());
+        impl_->cdsp.reset();
+        std::string e2;
+        if (!load(impl_->files, Precision::Fp16, impl_->threads_req, e2)) {
+            error = "cdsp_hmx failed and the ncnn fallback did not load: " + e2;
+            return false;
+        }
+        error.clear();
+#else
+        return false;
+#endif
+    }
 #ifdef FHT_WITH_NCNN
     const size_t px = static_cast<size_t>(h) * w;
     std::vector<ncnn::Mat> out(static_cast<size_t>(n));

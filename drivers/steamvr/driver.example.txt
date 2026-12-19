@@ -281,6 +281,17 @@ hand_model_finger_width = 100
 # The ghost look: how visible its body is, and how bright it gets towards the outline (0-1 each; applies live).
 hand_ghost_body = 0.10
 hand_ghost_edge = 0.85
+# Guide hands: an app that shows where to hold your hand (a packet to fht_handview flagged as a guide) gets this look
+# whatever hand_model is: the ghost, fitted to the joints, in a color per side (RRGGBB), how visible its body is and how
+# bright its outline (0-1 each). Your own hands are not affected. Guide hands follow hand_model_when like your own
+# (with auto, hidden while a game runs). Applies live.
+hand_guide_color_left = 408CE6
+hand_guide_color_right = FF9933
+# When the app says your hand is in place (packet flag 2), the outline and the ring and dot turn this color; the body
+# keeps its side's color. Default: Trolli Tools GREEN.
+hand_guide_color_ok = 3EA868
+hand_guide_body = 0.26
+hand_guide_edge = 0.95
 
 # --- Debug ------------------------------------------------------------------------------------------------------------
 # Debug skeleton view (the Frame): fht_handview also draws each hand's tracked joints and its SteamVR skeleton, over

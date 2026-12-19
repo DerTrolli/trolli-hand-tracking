@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <atomic>
 #include <cstring>
 #include <future>
 #include <mutex>
@@ -129,7 +130,24 @@ bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, st
                 if (!done[k]) std::memcpy(&features.data[k * per], &part.data[m * per], sizeof(float) * per);
             return true;
         };
-        if (npu()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool npu_ok = npu();
+        {
+            // One status line every 10 s: NPU runs, mean ms per run, failures (the tracker log has no per-backbone line).
+            static std::atomic<long> runs{0}, fails{0}, us{0};
+            static std::atomic<long long> last_ms{0};
+            ++(npu_ok ? runs : fails);
+            us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch()).count();
+            long long prev = last_ms.load();
+            if (now - prev >= 10000 && last_ms.compare_exchange_strong(prev, now) && prev != 0) {
+                const long r = runs.exchange(0), f = fails.exchange(0), u = us.exchange(0);
+                std::fprintf(stderr, "fht-trackerd: cdsp_hmx: %ld runs, %.2f ms mean, %ld failed (last 10 s)\n", r,
+                             r + f > 0 ? u / 1000.0 / static_cast<double>(r + f) : 0.0, f);
+            }
+        }
+        if (npu_ok) {
             impl_->cdsp_fails = 0;
             return true;
         }

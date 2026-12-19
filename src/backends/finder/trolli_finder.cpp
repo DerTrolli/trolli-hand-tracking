@@ -139,7 +139,7 @@ Mode TrolliFinder::mode_now() {
     return m;
 }
 
-std::vector<Box> TrolliFinder::find(const uint8_t* data, int w, int h, int stride, double* ms) {
+std::vector<Box> TrolliFinder::find(const uint8_t* data, int w, int h, int stride, double* ms, float* max_heat) {
     std::vector<Box> res;
     if (!impl_->loaded || !data || w < size_ || h < size_) return res;
     std::lock_guard<std::mutex> lk(run_m_);
@@ -161,6 +161,12 @@ std::vector<Box> TrolliFinder::find(const uint8_t* data, int w, int h, int strid
     const auto& s = impl_->out.shape;
     int g = size_ / 8;
     if (s.size() != 4 || s[1] != 6 || s[2] != g || s[3] != g) return res;
+    if (max_heat) {
+        float best = 0;
+        for (size_t i = 0, n = static_cast<size_t>(g) * g; i < n; ++i)
+            if (std::isfinite(impl_->out.data[i])) best = std::max(best, sigmoid(impl_->out.data[i]));
+        *max_heat = best;
+    }
     res = decode(impl_->out.data.data(), g, thr_, 4, static_cast<float>(w), static_cast<float>(h));
     if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return res;
@@ -189,6 +195,7 @@ void TrolliFinder::note(const SearchNote& n) {
     note_mode_ = n.mode;
     note_step_ = n.step;
     ms_ += n.ms;
+    if (n.max_heat >= 0) best_heat_[n.camera] = std::max(best_heat_[n.camera], n.max_heat);
     ms_max_ = std::max(ms_max_, n.ms);
     palms_ += static_cast<int>(n.palms.size());
     ours_total_ += static_cast<int>(n.ours.size());
@@ -249,8 +256,8 @@ void TrolliFinder::note(const SearchNote& n) {
     }
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    std::fprintf(log_, "{\"t\":%.3f,\"mode\":\"%s\",\"step\":\"%s\",\"cam\":\"%s\",\"ms\":%.1f,\"ours\":[", ts.tv_sec + ts.tv_nsec * 1e-9,
-                 mode_name(n.mode), n.step.c_str(), n.camera.c_str(), n.ms);
+    std::fprintf(log_, "{\"t\":%.3f,\"mode\":\"%s\",\"step\":\"%s\",\"cam\":\"%s\",\"ms\":%.1f,\"max_heat\":%.3f,\"ours\":[", ts.tv_sec + ts.tv_nsec * 1e-9,
+                 mode_name(n.mode), n.step.c_str(), n.camera.c_str(), n.ms, n.max_heat);
     for (size_t i = 0; i < n.ours.size(); ++i) {
         const Box& b = n.ours[i];
         int gate = i < n.gate.size() ? n.gate[i] : 0;
@@ -286,7 +293,7 @@ std::string TrolliFinder::summary() {
         std::snprintf(r, sizeof(r), "%.2f", size_ratio_[size_ratio_.size() / 2]);
         ratio = r;
     }
-    char b[600];
+    char b[900];
     std::snprintf(b, sizeof(b),
                   "trolli finder (%s%s%s): %d runs, %.1f ms avg / %.1f max; MediaPipe hands %d, ours on %d of them, same side "
                   "%d of %d judged; our boxes %d, %d with no MediaPipe hand (%d right, %d left); palm finds %d (crop/box %s)%s",
@@ -296,6 +303,21 @@ std::string TrolliFinder::summary() {
                   note_mode_ >= Mode::Assist ? (std::string("; ") + mode_name(note_mode_) + " set the side " +
                                                 std::to_string(assisted_) + "x, added " + std::to_string(from_ours_) +
                                                 " hand(s)").c_str() : "");
+    // The strongest hand heat per camera in this window (the threshold is %.2f): low everywhere with no hand followed =
+    // nothing to see (dark, backlit); near the threshold = seen but refused.
+    std::string heat;
+    for (const auto& kv : best_heat_) {
+        char hb[48];
+        std::snprintf(hb, sizeof(hb), "%s%s %.2f", heat.empty() ? "" : ", ", kv.first.c_str(), kv.second);
+        heat += hb;
+    }
+    best_heat_.clear();
+    if (!heat.empty()) {
+        char tb[200];
+        std::snprintf(tb, sizeof(tb), "; best heat (threshold %.2f): ", thr_);
+        std::string add = tb + heat;
+        std::snprintf(b + std::strlen(b), sizeof(b) - std::strlen(b), "%s", add.c_str());
+    }
     runs_ = palms_ = hands_ = hands_found_ = side_same_ = side_judged_ = ours_alone_ = ours_alone_r_ = assisted_ = from_ours_ =
         ours_total_ = 0;
     ms_ = ms_max_ = 0;

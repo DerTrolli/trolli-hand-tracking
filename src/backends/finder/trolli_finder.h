@@ -22,6 +22,7 @@
 #pragma once
 #include <chrono>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -45,6 +46,7 @@ struct SearchNote {
     std::string step;
     std::string camera;
     double ms = 0;
+    float max_heat = -1;  // strongest heat in the picture, -1 = not measured
     std::vector<Box> ours;
     std::vector<uint8_t> gate;  // per box: kSeen / kStill (finder_core.h Gate), the same in shadow and assist
     struct Palm {
@@ -81,7 +83,9 @@ public:
     std::string step();  // the open window's step name
     bool camera_wanted(const std::string& name) const;
     // Runs the network on one camera picture (thread-safe; one at a time). Empty if not loaded.
-    std::vector<Box> find(const uint8_t* data, int w, int h, int stride, double* ms = nullptr);
+    // max_heat: the strongest hand heat anywhere in the picture (0-1), also when it is under the threshold, so a log
+    // can tell "nothing there" (dark, backlit) from "seen but refused".
+    std::vector<Box> find(const uint8_t* data, int w, int h, int stride, double* ms = nullptr, float* max_heat = nullptr);
     float side_min() const { return side_min_; }
     float size_scale() const { return size_scale_; }
     // Settings for each camera's Gate.
@@ -133,6 +137,7 @@ private:
         ours_alone_r_ = 0, assisted_ = 0, from_ours_ = 0, ours_total_ = 0;
     double ms_ = 0, ms_max_ = 0;
     std::vector<float> size_ratio_;
+    std::map<std::string, float> best_heat_;  // per camera since the last summary (max heat, also under the threshold)
     Mode note_mode_ = Mode::Off;
     std::string note_step_;  // palm crop size / our box's long side, for matched finds
 };

@@ -534,7 +534,7 @@ private:
                 note.mode = fmode;
                 note.step = trolli_->step();
                 note.camera = cam.name;
-                note.ours = trolli_->find(img.data, img.width, img.height, img.stride, &note.ms);
+                note.ours = trolli_->find(img.data, img.width, img.height, img.stride, &note.ms, &note.max_heat);
                 trolli_->setup_gate(cam.gate);
                 note.gate = cam.gate.check(note.ours, std::chrono::duration<double>(Clock::now().time_since_epoch()).count());
                 for (const Track& t : cam.tracks)

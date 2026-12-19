@@ -51,7 +51,10 @@ int main() {
     f.init(base(kData + "/tiny_finder.onnx", window));
     CHECK(f.allowed() == finder::Mode::Assist);
     CHECK(f.input_size() == 64);
-    auto got = f.find(pic.data(), 1056, 1024, 1056);
+    float heat = -1;
+    auto got = f.find(pic.data(), 1056, 1024, 1056, nullptr, &heat);
+    CHECK(heat > 0 && heat <= 1);                       // the strongest heat is measured whether or not a box passes
+    for (const auto& bx : got) CHECK(bx.score <= heat + 1e-5f);
     std::vector<std::vector<double>> want;
     {
         std::ifstream t(kData + "/tiny_model.txt");
@@ -99,6 +102,7 @@ int main() {
     n.camera = "slam_left";
     n.step = "right";
     n.ms = 12;
+    n.max_heat = 0.93f;
     finder::Box b1;
     b1.x0 = 100, b1.y0 = 100, b1.x1 = 200, b1.y1 = 220, b1.score = 0.9f, b1.p_right = 0.95f;
     finder::Box b2 = b1;
@@ -114,6 +118,7 @@ int main() {
     CHECK(s.find("ours on 1 of them, same side 1 of 1") != std::string::npos);
     CHECK(s.find("1 with no MediaPipe hand (0 right, 1 left)") != std::string::npos);
     CHECK(s.find("crop/box 1.25") != std::string::npos);
+    CHECK(s.find("best heat (threshold") != std::string::npos && s.find("slam_left 0.93") != std::string::npos);
     CHECK(f.summary().empty());  // reset
 
     // The search log: one JSON line per note, private file, written out by the 2-s summary.

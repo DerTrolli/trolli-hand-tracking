@@ -63,3 +63,4 @@ __pycache__/
 third_party/umetrack/*.onnx
 third_party/umetrack/*.json
 dev/gpu_bench/out/
+/tests/data/finder/

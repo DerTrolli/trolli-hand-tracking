@@ -6,3 +6,4 @@ claude/port-0004-menu-pinch
 claude/port-0007-hand-finder
 claude/port-gaze-select
 claude/port-touch
+claude/trial-npu-pr14

@@ -97,9 +97,39 @@ bool Backbone::load(const std::string& files, Precision precision, int threads, 
 
 bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error, const bool* active) {
     if (impl_->cdsp) {
-        // The NPU path runs every slot (the empty-slot mask is only a CPU saving). After 3 failed runs in a row it is
-        // dropped for good and the backbone reloads in ncnn (fp16 on the same files), so tracking carries on.
-        if (impl_->cdsp->run(crops, n, h, w, features, error)) {
+        // Empty detector slots (active[k] false) are not run: only the active crops plus ONE empty one go to the NPU,
+        // and that one's features stand in for every empty slot (what the ncnn path does with its black-crop cache).
+        // After 3 failed runs in a row the NPU is dropped for good and the backbone reloads in ncnn (fp16 on the same
+        // files), so tracking carries on.
+        auto npu = [&]() -> bool {
+            const size_t px = static_cast<size_t>(h) * w;
+            std::vector<int> sel;
+            int spare = -1;
+            for (int k = 0; k < n; ++k) {
+                if (!active || active[k]) sel.push_back(k);
+                else if (spare < 0) spare = k;
+            }
+            if (spare < 0)
+                return impl_->cdsp->run(crops, n, h, w, features, error);
+            const int m = static_cast<int>(sel.size());
+            std::vector<float> packed(static_cast<size_t>(m + 1) * px);
+            for (int j = 0; j < m; ++j) std::memcpy(&packed[j * px], crops + sel[j] * px, sizeof(float) * px);
+            std::memcpy(&packed[m * px], crops + spare * px, sizeof(float) * px);
+            Tensor part;
+            if (!impl_->cdsp->run(packed.data(), m + 1, h, w, part, error) || part.shape.size() != 4) return false;
+            const size_t per = static_cast<size_t>(part.shape[1]) * part.shape[2] * part.shape[3];
+            features.shape = {n, part.shape[1], part.shape[2], part.shape[3]};
+            features.data.resize(static_cast<size_t>(n) * per);
+            std::vector<bool> done(static_cast<size_t>(n), false);
+            for (int j = 0; j < m; ++j) {
+                std::memcpy(&features.data[sel[j] * per], &part.data[j * per], sizeof(float) * per);
+                done[sel[j]] = true;
+            }
+            for (int k = 0; k < n; ++k)
+                if (!done[k]) std::memcpy(&features.data[k * per], &part.data[m * per], sizeof(float) * per);
+            return true;
+        };
+        if (npu()) {
             impl_->cdsp_fails = 0;
             return true;
         }

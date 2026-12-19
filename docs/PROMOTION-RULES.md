@@ -37,6 +37,14 @@ Only when the change edits fork code: a patch to the tracker, driver or hand vie
    PRs first), and which test-repo doc holds the status.
 4. Port patches onto the **new** upstream; do not carry stale ones. A conflict with upstream is solved in the branch.
 
+## Stacked PRs (allowed exception)
+
+Rule 1 says branches are based on fork `main`. A branch may be based on another feature branch only when it really
+needs that code (checked by trying to apply it on `main`). Today: guide hands (needs 3D hands) and touch (needs gaze
+select, they share the mode switch). The PR body must say "stacked on PR N", the base is merged first, and
+`features.txt` lists the base before the dependent branch. Retarget to `main` once the base has merged. Do not
+rewrite either branch to hide the dependency.
+
 ## When it merges to fork `main`
 
 All of these, in order:

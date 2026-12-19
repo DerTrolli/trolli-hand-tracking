@@ -20,7 +20,8 @@ void touch_settings(const Config& cfg) {
     for (const char* k : {"trolli_finder", "trolli_finder_model", "trolli_finder_threshold", "trolli_finder_threads",
                           "trolli_finder_cameras", "trolli_finder_side_min", "trolli_finder_size_scale",
                           "trolli_finder_window", "trolli_finder_window_max_s", "trolli_finder_log",
-                          "trolli_finder_need_seen", "trolli_finder_still_px", "trolli_finder_still_s"})
+                          "trolli_finder_need_seen", "trolli_finder_still_px", "trolli_finder_still_s",
+                          "trolli_finder_min_presence"})
         (void)cfg.get_string(k, "");
 }
 
@@ -45,6 +46,7 @@ void TrolliFinder::init(const Config& cfg) {
     size_scale_ = static_cast<float>(std::clamp(cfg.get_double("trolli_finder_size_scale", 1.25), 0.5, 3.0));
     window_max_s_ = std::clamp(cfg.get_double("trolli_finder_window_max_s", 120), 1.0, 3600.0);
     need_seen_ = cfg.get_int("trolli_finder_need_seen", 1) != 0;
+    min_presence_ = static_cast<float>(std::clamp(cfg.get_double("trolli_finder_min_presence", 0), 0.0, 1.0));
     still_px_ = std::clamp(cfg.get_double("trolli_finder_still_px", 2), 0.0, 50.0);
     still_s_ = std::clamp(cfg.get_double("trolli_finder_still_s", 5), 0.5, 600.0);
     window_path_ = cfg.get_path("trolli_finder_window", "/run/user/" + std::to_string(getuid()) + "/fht-trolli-finder");
@@ -291,8 +293,9 @@ std::string TrolliFinder::summary() {
                   mode_name(note_mode_), note_step_.empty() ? "" : ", step ", note_step_.c_str(), runs_, ms_ / runs_, ms_max_,
                   hands_, hands_found_, side_same_, side_judged_, ours_total_, ours_alone_, ours_alone_r_, ours_alone_ - ours_alone_r_,
                   palms_, ratio.c_str(),
-                  note_mode_ == Mode::Assist ? ("; assist set the side " + std::to_string(assisted_) + "x, added " +
-                                                std::to_string(from_ours_) + " hand(s)").c_str() : "");
+                  note_mode_ >= Mode::Assist ? (std::string("; ") + mode_name(note_mode_) + " set the side " +
+                                                std::to_string(assisted_) + "x, added " + std::to_string(from_ours_) +
+                                                " hand(s)").c_str() : "");
     runs_ = palms_ = hands_ = hands_found_ = side_same_ = side_judged_ = ours_alone_ = ours_alone_r_ = assisted_ = from_ours_ =
         ours_total_ = 0;
     ms_ = ms_max_ = 0;

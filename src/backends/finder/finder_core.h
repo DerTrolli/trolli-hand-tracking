@@ -14,11 +14,15 @@
 
 namespace fht::finder {
 
-enum class Mode { Off = 0, Shadow = 1, Assist = 2 };
-inline const char* mode_name(Mode m) { return m == Mode::Assist ? "assist" : m == Mode::Shadow ? "shadow" : "off"; }
+// Ordered: a window asking for more than the setting allows runs as what it allows.
+enum class Mode { Off = 0, Shadow = 1, Assist = 2, Replace = 3 };
+inline const char* mode_name(Mode m) {
+    return m == Mode::Replace ? "replace" : m == Mode::Assist ? "assist" : m == Mode::Shadow ? "shadow" : "off";
+}
 inline Mode parse_mode(const std::string& s) {  // unknown -> Off
     if (s == "shadow") return Mode::Shadow;
     if (s == "assist") return Mode::Assist;
+    if (s == "replace") return Mode::Replace;
     return Mode::Off;
 }
 

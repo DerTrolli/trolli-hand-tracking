@@ -487,11 +487,15 @@ private:
         if (look) {
             cam.cadence.searched();
             std::vector<HandRect> finds;
-            if (!cam.meta || !meta_only_) {
+            // Trolli finder (patch 0007). replace: it is the only hand finder, so the palm detector and Meta's
+            // detector don't run in this search at all (test mode, only inside its time window).
+            finder::Mode fmode = cam.trolli ? trolli_->mode_now() : finder::Mode::Off;
+            const bool replace = fmode == finder::Mode::Replace;
+            if (!replace && (!cam.meta || !meta_only_)) {
                 for (const Palm& p : cam.models.detect_palms(img, cam.turn, min_palm_)) finds.push_back(rect_from_palm(p));
                 cam.detect_ms += cam.models.last_detect_ms;
             }
-            if (cam.meta) {
+            if (cam.meta && !replace) {
                 // Meta's detector gives a center and size but no direction; the landmark model needs the hand
                 // roughly upright in its crop, so try this camera's likely directions in turn, one per search.
                 const auto& turns = cam.feed.turns_deg;
@@ -521,9 +525,8 @@ private:
                     }
                 }
             }
-            // Trolli finder (patch 0007), on the same picture. Shadow: only noted. Assist: its sure left/right goes to
-            // the hand a palm find becomes, and its boxes no palm find fell in are tried as new hands too.
-            finder::Mode fmode = cam.trolli ? trolli_->mode_now() : finder::Mode::Off;
+            // On the same picture. Shadow: only noted. Assist: its sure left/right goes to the hand a palm find
+            // becomes, and its boxes no palm find fell in are tried as new hands too. Replace: its boxes are the finds.
             finder::SearchNote note;
             std::vector<float> hint(finds.size(), -1.0f);  // assist: p_right for the find's hand, -1 = MediaPipe's own
             std::vector<bool> extra(finds.size(), false);   // a find that came from our box alone
@@ -551,7 +554,7 @@ private:
                     centre(g, x, y);
                     note.palms.push_back({x, y, 0});
                 }
-                if (fmode == finder::Mode::Assist) {
+                if (fmode == finder::Mode::Assist || replace) {
                     auto sure = [&](const finder::Box& b) { return std::fabs(b.p_right - 0.5f) >= trolli_->side_min() - 0.5f; };
                     std::vector<bool> covered(note.ours.size(), false);
                     for (size_t i = 0; i < finds.size(); ++i) {
@@ -583,10 +586,11 @@ private:
                         }
                     const auto& turns = cam.feed.turns_deg;
                     float deg = turns.empty() ? 0 : turns[cam.turn % turns.size()];
-                    // At most one box of ours per search becomes a find (best first: decode sorts by score), so a
-                    // steady false box costs one landmark run per search, not up to four.
-                    // Only a box this camera's previous search also had, and not a still spot (Gate).
-                    for (size_t k = 0, added = 0; k < note.ours.size() && added < 1; ++k) {
+                    // Assist: at most one box of ours per search becomes a find (best first: decode sorts by score), so
+                    // a steady false box costs one landmark run per search, not up to four. Replace: as many as there
+                    // are free hand slots. Only a box this camera's previous search also had, and not a still spot.
+                    size_t room = replace ? static_cast<size_t>(std::max(0, 2 - active)) : 1;
+                    for (size_t k = 0, added = 0; k < note.ours.size() && added < room; ++k) {
                         if (covered[k]) continue;
                         if (trolli_->need_seen() && !(note.gate[k] & finder::kSeen)) continue;
                         if (note.gate[k] & finder::kStill) continue;
@@ -619,13 +623,15 @@ private:
                 HandLandmarks lm = cam.models.landmarks(img, r);
                 cam.landmark_ms += cam.models.slot_ms[0];
                 ++cam.landmark_runs;
-                if (lm.valid && lm.presence >= 0.2f && lm.presence < min_presence_) {
+                // A find from our box may have its own bar (trolli_finder_min_presence; default: the same).
+                const float need = extra[fi] ? trolli_->min_presence(min_presence_) : min_presence_;
+                if (lm.valid && lm.presence >= 0.2f && lm.presence < need) {
                     // Near miss on a guessed direction: crop again from what the landmark model saw, once.
                     lm = cam.models.landmarks(img, rect_from_landmarks(lm));
                     cam.landmark_ms += cam.models.slot_ms[0];
                     ++cam.landmark_runs;
                 }
-                const bool ok = !(!lm.valid || lm.presence < min_presence_);  // the old test exactly (NaN included)
+                const bool ok = !(!lm.valid || lm.presence < need);  // the old test exactly (NaN included)
                 if (fmode != finder::Mode::Off)
                     note.tries.push_back({r.cx, r.cy, r.size, extra[fi], lm.valid && std::isfinite(lm.presence) ? lm.presence : -1.0f,
                                           ok ? 1 : 0});

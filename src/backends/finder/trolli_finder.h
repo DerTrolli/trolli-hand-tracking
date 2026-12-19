@@ -1,12 +1,13 @@
 // Trolli hand finder in the tracker: a second hand detector next to MediaPipe's palm detector in the hand search
 // (frame-hand-tests umeframe/patches/0007). Settings (handtracking.conf, read when the tracker starts):
-//   trolli_finder = off | shadow | assist   the most it may do (default off: the model isn't even loaded)
+//   trolli_finder = off | shadow | assist | replace   the most it may do (default off: the model isn't even loaded)
 //   trolli_finder_model, trolli_finder_threshold, trolli_finder_threads, trolli_finder_cameras,
 //   trolli_finder_side_min, trolli_finder_size_scale, trolli_finder_window, trolli_finder_window_max_s,
-//   trolli_finder_log, trolli_finder_need_seen, trolli_finder_still_px, trolli_finder_still_s
+//   trolli_finder_log, trolli_finder_need_seen, trolli_finder_still_px, trolli_finder_still_s,
+//   trolli_finder_min_presence
 //   (see config/handtracking.example.conf)
 // It only works while a time window is open: a small file (trolli_finder_window, default
-// /run/user/<uid>/fht-trolli-finder) holding "<shadow|assist> <until, unix seconds> [step name]". Past "until", or
+// /run/user/<uid>/fht-trolli-finder) holding "<shadow|assist|replace> <until, unix seconds> [step name]". Past "until", or
 // further ahead than trolli_finder_window_max_s, or without the file, it does nothing; a request for assist when the
 // setting says shadow runs as shadow. So every test switches itself off, and nothing needs a restart in between.
 //   shadow: runs on the same pictures as the palm detector and only logs (2 s summary + one JSON line per search);
@@ -14,6 +15,10 @@
 //   assist: its confident left/right sets the side of each new hand it overlaps, and its boxes the palm detector
 //           missed are tried as new hands (MediaPipe's landmark model still has to confirm them), but only a box
 //           that also showed in that camera's previous search and isn't a still spot (finder_core.h Gate).
+//   replace: (test mode) the only hand finder: the palm detector and Meta's detector don't run in the search; our
+//           gated boxes (up to the free hand slots) are the finds and set the side when sure. MediaPipe's landmark
+//           model still confirms each one (bar: trolli_finder_min_presence, default the tracker's own) and follows
+//           the hand from there, as before.
 #pragma once
 #include <chrono>
 #include <cstdio>
@@ -85,6 +90,8 @@ public:
         g.still_s = still_s_;
     }
     bool need_seen() const { return need_seen_; }
+    // The landmark model's bar for a find from our box: trolli_finder_min_presence if set (> 0), else `normal`.
+    float min_presence(float normal) const { return min_presence_ > 0 ? min_presence_ : normal; }
     // Matching rule shared by the backend and the log: a point (a palm find or a hand's landmark centre) belongs to
     // our box if it lies inside it grown by 15% on each side.
     static int match(const std::vector<Box>& ours, float x, float y);
@@ -106,6 +113,7 @@ private:
     float thr_ = 0.3f, side_min_ = 0.8f, size_scale_ = 1.25f;
     double window_max_s_ = 120, still_px_ = 2, still_s_ = 5;
     bool need_seen_ = true;
+    float min_presence_ = 0;  // 0: the tracker's mediapipe_min_presence
     std::mutex run_m_, stat_m_, win_m_;
     Window window_;
     bool have_window_ = false;

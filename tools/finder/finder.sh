@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # finder.sh: the Trolli hand finder on the Frame (UmeFrame patch 0007). Runs ON THE FRAME (user steamos).
 #
-#   finder.sh install DIR [--allow off|shadow|assist]   tracker + bench + model from DIR (see below); default allow off
+#   finder.sh install DIR [--allow off|shadow|assist|replace]   tracker + bench + model from DIR (see below); default allow off
 #   finder.sh bench [RUNS]                              time the model (nobody wearing the headset)
-#   finder.sh step NAME [SECONDS] [shadow|assist]       open a window for one test step (default 20 s, shadow), wait
+#   finder.sh step NAME [SECONDS] [shadow|assist|replace]       open a window for one test step (default 20 s, shadow), wait
 #                                                       for it to close by itself, then print what the finder saw
 #   finder.sh close                                     close any open window now
 #   finder.sh report [FILE]                             per-step table from the search log (today's by default)
-#   finder.sh allow off|shadow|assist                   change what the tracker may do (restarts the tracker)
+#   finder.sh allow off|shadow|assist|replace                   change what the tracker may do (restarts the tracker)
 #   finder.sh status
 #   finder.sh rollback                                  the tracker from before the install, trolli_* settings out
 #
@@ -80,10 +80,10 @@ restart_and_check() {  # restart the tracker; healthy = still running after the 
 
 cmd_install() {
     local dir="${1:-}" allow=off
-    [ -d "$dir" ] || fail "usage: finder.sh install DIR [--allow off|shadow|assist]"
+    [ -d "$dir" ] || fail "usage: finder.sh install DIR [--allow off|shadow|assist|replace]"
     shift
     if [ "${1:-}" = "--allow" ]; then allow="${2:-}"; fi
-    case "$allow" in off|shadow|assist) ;; *) fail "--allow wants off, shadow or assist";; esac
+    case "$allow" in off|shadow|assist|replace) ;; *) fail "--allow wants off, shadow, assist or replace";; esac
     for f in fht-trackerd fht_finder_bench SHA256SUMS finder.onnx; do [ -f "$dir/$f" ] || fail "$dir/$f is missing"; done
     (cd "$dir" && sha256sum -c --quiet SHA256SUMS) || fail "checksums don't match SHA256SUMS"
     is_arm64 "$dir/fht-trackerd" || fail "fht-trackerd is not an aarch64 program"
@@ -136,7 +136,7 @@ cmd_rollback() {
 
 cmd_allow() {
     local allow="${1:-}"
-    case "$allow" in off|shadow|assist) ;; *) fail "usage: finder.sh allow off|shadow|assist";; esac
+    case "$allow" in off|shadow|assist|replace) ;; *) fail "usage: finder.sh allow off|shadow|assist|replace";; esac
     rm -f "$WINDOW"
     set_conf_keys "trolli_finder = $allow"
     restart_and_check || fail "the tracker isn't healthy after the restart (undo: $0 rollback)"
@@ -149,17 +149,23 @@ cmd_bench() {
     nice -n 10 "$BIN/fht_finder_bench" --model "$MODELS/finder.onnx" --runs "$runs" --threads 1,2 --cpus 0,4,7 --nice 0
 }
 
+mode_rank() { case "$1" in shadow) echo 1;; assist) echo 2;; replace) echo 3;; *) echo 0;; esac; }
+
 cmd_step() {
     local name="${1:-}" secs="${2:-20}" mode="${3:-shadow}"
-    [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || fail "usage: finder.sh step NAME [SECONDS] [shadow|assist] (NAME: letters, digits, - _)"
+    [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || fail "usage: finder.sh step NAME [SECONDS] [shadow|assist|replace] (NAME: letters, digits, - _)"
     [[ "$secs" =~ ^[0-9]{1,3}$ ]] || fail "SECONDS: 3 to $MAX_STEP_S"
     secs=$((10#$secs))
     [ "$secs" -ge 3 ] && [ "$secs" -le "$MAX_STEP_S" ] || fail "SECONDS: 3 to $MAX_STEP_S"
-    case "$mode" in shadow|assist) ;; *) fail "mode: shadow or assist";; esac
+    case "$mode" in shadow|assist|replace) ;; *) fail "mode: shadow, assist or replace";; esac
+    # replace (our finder alone, no palm detector) is the riskiest: at most 30 s per window.
+    if [ "$mode" = replace ] && [ "$secs" -gt 30 ]; then fail "replace steps are at most 30 s"; fi
     local allowed
     allowed=$(grep -E '^[[:space:]]*trolli_finder[[:space:]]*=' "$CONF" | tail -1 | sed -E 's/.*=[[:space:]]*//; s/[[:space:]]+$//' || true)
-    case "$allowed" in shadow|assist) ;; *) fail "trolli_finder is not shadow/assist in $CONF (finder.sh allow shadow)";; esac
-    if [ "$mode" = assist ] && [ "$allowed" = shadow ]; then say "the tracker allows shadow only: this step runs as shadow"; mode=shadow; fi
+    case "$allowed" in shadow|assist|replace) ;; *) fail "trolli_finder is not shadow/assist/replace in $CONF (finder.sh allow shadow)";; esac
+    if [ "$(mode_rank "$mode")" -gt "$(mode_rank "$allowed")" ]; then
+        say "the tracker allows $allowed only: this step runs as $allowed"; mode=$allowed
+    fi
     systemctl --user is-active --quiet fht-trackerd || fail "the tracker isn't running"
     finder_loaded_now || fail "the running tracker didn't load the finder at its start (settings changed since? finder.sh allow $allowed)"
     local max_s

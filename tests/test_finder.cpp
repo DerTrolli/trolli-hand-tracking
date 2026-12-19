@@ -150,6 +150,14 @@ static void test_window() {
     Window shadow{Mode::Shadow, 1030, ""};
     CHECK(effective_mode(Mode::Assist, shadow, true, 1000, 120) == Mode::Shadow);
     CHECK(parse_mode("assist") == Mode::Assist && parse_mode("Shadow") == Mode::Off && parse_mode("") == Mode::Off);
+    // replace: the strongest mode; capped by what the setting allows.
+    Window rep{Mode::Replace, 1030, "only"};
+    CHECK(parse_mode("replace") == Mode::Replace && std::string(mode_name(Mode::Replace)) == "replace");
+    CHECK(parse_window("replace 1000.5 only_left", w) && w.mode == Mode::Replace && w.step == "only_left");
+    CHECK(effective_mode(Mode::Replace, rep, true, 1000, 120) == Mode::Replace);
+    CHECK(effective_mode(Mode::Assist, rep, true, 1000, 120) == Mode::Assist);
+    CHECK(effective_mode(Mode::Shadow, rep, true, 1000, 120) == Mode::Shadow);
+    CHECK(effective_mode(Mode::Replace, open, true, 1000, 120) == Mode::Assist);
 }
 
 static Box box_at(float cx, float cy, float side) {

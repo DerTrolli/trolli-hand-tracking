@@ -187,6 +187,17 @@ class Script(unittest.TestCase):
         self.sh("close")
         self.assertFalse(os.path.exists(f"{self.run_dir}/fht-trolli-finder"))
 
+    def test_step_replace_capped_by_allow_and_30_s(self):
+        self.sh("allow", "assist")
+        p = self.sh("step", "only", "3", "replace")
+        self.assertIn("runs as assist", p.stdout)
+        self.assertIn("step only: assist for 3 s", p.stdout)
+        p = self.sh("step", "only", "31", "replace", ok=False)
+        self.assertIn("at most 30 s", p.stderr)
+        self.sh("allow", "replace")
+        p = self.sh("step", "only", "3", "replace")
+        self.assertIn("step only: replace for 3 s", p.stdout)
+
     def test_install_refuses_bad_artifacts_without_changes(self):
         d = os.path.join(self.home, "art")
         os.makedirs(d)

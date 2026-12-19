@@ -37,6 +37,9 @@
 #include "common/pacing.h"
 #include "common/udp.h"
 #include "fht/debug_view.h"
+#include "gaze_ray.h"  // gazepinch: gaze_aim
+#include "trolli_mode.h"  // Trolli Tools: hand / gaze / touch
+#include "gaze_hit.h"     // distance to the gazed panel (gazehit), to hide the beam
 #include "gestures/angular_velocity.h"
 #include "output/room_view_gate.h"
 #include "output/controller_handover.h"
@@ -501,6 +504,106 @@ public:
             // around that moment, so it moves at an even pace every display frame. (The older prediction + glide,
             // motion = predict, was removed 2026-11-23: it left 3-5 visible copies of a moving hand.)
             interpolate(hs, aim, ts, use_ahead ? &next : nullptr);
+            // gazepinch gaze aim (gaze_aim in driver.txt): the laser comes from the eyes instead of the hand. The ray
+            // starts at the head and follows the calibrated gaze that gazed.py publishes; the pinch stays the trigger.
+            // With no fresh gaze (gazed not running, eyes closed for long, headset off) the hand's laser comes back.
+            // Trolli Tools picks one input mode; gaze aim runs only in gaze select (or as before without the menu).
+            const trolli::Mode tmode = mode_reader_.mode();
+            const bool gaze_allowed = gaze_aim_ && (tmode == trolli::Mode::Unknown || trolli::gaze_on(tmode));
+            if (!gaze_allowed && (gaze_active_ || gaze_locked_ || gaze_hold_)) {
+                gaze_active_ = gaze_locked_ = gaze_hold_ = gaze_pinch_ = false;
+                gaze_hist_.clear();
+            }
+            if (gaze_allowed) {
+                // Look and pinch: a quick pinch clicks where you looked just before the fingers closed (the eyes
+                // move on as the hand closes); a held pinch freezes that spot and the hand drags the pointer from
+                // there (scrolling a page), at gaze_drag_gain times the hand's turn past a small dead zone.
+                gazepinch::Ray gr;
+                vr::TrackedDevicePose_t hmd_now{};
+                vr::VRServerDriverHost()->GetRawTrackedDevicePoses(0, &hmd_now, 1);
+                const bool ok = hmd_now.bPoseIsValid && gaze_reader_.latest(gr);
+                const auto tnow = std::chrono::steady_clock::now();
+                const bool pinch = w && (w->buttons & 1u) != 0;   // index pinch: the trigger (clicks)
+                const bool middle = w && (w->buttons & 2u) != 0;  // middle pinch: nudge without clicking, and teach
+                const bool any = pinch || middle;
+                const Pose hand_ray = aim;  // the hand's own (Meta) pointer ray, smoothed
+                if (ok) {
+                    float q[4];
+                    gazepinch::RayReader::rotation(gr, q);
+                    const auto& hm = hmd_now.mDeviceToAbsoluteTracking.m;
+                    gaze_hist_.push_back({tnow, quat_from_matrix(hm) * Quat{q[0], q[1], q[2], q[3]}});
+                    while (gaze_hist_.size() > 2 && tnow - gaze_hist_.front().first > std::chrono::milliseconds(400))
+                        gaze_hist_.pop_front();
+                }
+                if (!ok) gaze_hist_.clear();  // gaze off (double blink) or lost: never lock onto an old look
+                const bool holding = gaze_hold_ && tnow < gaze_hold_until_;
+                if (any && !gaze_pinch_ && (ok || holding)) {  // pinch start: lock the look from 75 ms ago
+                    gaze_locked_ = false;
+                    if (holding) {  // right after a nudge: start from the nudged spot
+                        gaze_lock_ = gaze_hold_look_;
+                        gaze_locked_ = true;
+                    } else {
+                        for (auto it = gaze_hist_.rbegin(); it != gaze_hist_.rend(); ++it) {
+                            gaze_lock_ = it->second;
+                            gaze_locked_ = true;
+                            if (tnow - it->first >= std::chrono::milliseconds(75)) break;
+                        }
+                    }
+                    gaze_lock_raw_ = gaze_lock_;
+                    gaze_lock_teach_ = middle && !pinch;
+                    gaze_hold_ = false;
+                    gaze_hand0_ = hand_ray.orientation;
+                    if (hmd_now.bPoseIsValid) gaze_head0_ = quat_from_matrix(hmd_now.mDeviceToAbsoluteTracking.m);
+                }
+                if (!any && gaze_pinch_ && gaze_locked_ && gaze_lock_teach_) {
+                    // A nudge ended: where the cursor was moved to is what was looked at. Teach gazed (head-relative,
+                    // in the head pose of the pinch start), and hold the nudged spot for a click that follows.
+                    gaze_lessons_.send(gaze_head0_, gaze_lock_raw_, gaze_last_look_);
+                    gaze_hold_ = true;
+                    gaze_hold_look_ = gaze_last_look_;
+                    gaze_hold_until_ = tnow + std::chrono::milliseconds(1500);
+                    gaze_hold_eyes_ = gaze_hist_.empty() ? gaze_lock_raw_ : gaze_hist_.back().second;
+                }
+                if (!any) gaze_locked_ = false;
+                if (gaze_hold_ && !gaze_hist_.empty()) {  // the eyes moved on: the hold ends
+                    const Quat d = gaze_hist_.back().second * conjugate(gaze_hold_eyes_);
+                    if (2.0f * std::acos(std::clamp(std::fabs(d.w), 0.0f, 1.0f)) > 3.0f * float(M_PI) / 180.0f)
+                        gaze_hold_ = false;
+                }
+                if (gaze_hold_ && tnow >= gaze_hold_until_) gaze_hold_ = false;
+                gaze_pinch_ = any;
+                if (hmd_now.bPoseIsValid && (gaze_locked_ || gaze_hold_ || ok)) {
+                    Quat look = gaze_locked_ ? gaze_lock_ : gaze_hold_ ? gaze_hold_look_ : gaze_hist_.back().second;
+                    if (gaze_locked_) {
+                        Quat d = hand_ray.orientation * conjugate(gaze_hand0_);  // the hand's turn since the pinch
+                        if (d.w < 0) d = {-d.w, -d.x, -d.y, -d.z};
+                        const float ang = 2.0f * std::acos(std::clamp(d.w, -1.0f, 1.0f));
+                        const float dz = gaze_drag_deadzone_deg_ * float(M_PI) / 180.0f;
+                        const float s2 = std::sqrt(std::max(0.0f, 1.0f - d.w * d.w));
+                        if (ang > dz && s2 > 1e-6f) {
+                            const float a2 = (ang - dz) * gaze_drag_gain_ * 0.5f;
+                            const float k = std::sin(a2) / s2;
+                            look = Quat{std::cos(a2), d.x * k, d.y * k, d.z * k} * look;
+                        }
+                    }
+                    const auto& hm = hmd_now.mDeviceToAbsoluteTracking.m;
+                    // The laser starts gaze_aim_start_m out along the gaze, not at the face: it runs along the line
+                    // of sight, so it hits the same spot but is seen nearly end-on (user, 2026-12-14: a laser
+                    // from the face "is horrible").
+                    gaze_last_look_ = look;
+                    const Vec3 fwd = rotate(look, Vec3{0, 0, -1});
+                    // With gazehit running, start just in front of the panel instead, so no beam shows (user:
+                    // only the dot, no laser). gaze_hide_beam_frac = 0 turns that off.
+                    float hit_m = 0;
+                    const bool have_hit = gaze_hide_frac_ > 0 && hit_reader_.distance(hit_m);
+                    const float start_m = gazepinch::beam_start(gaze_start_m_, have_hit, hit_m, gaze_hide_frac_);
+                    aim = Pose{Vec3{hm[0][3], hm[1][3], hm[2][3]} + fwd * start_m, look};
+                }
+                if (ok != gaze_active_) {
+                    log("%s gaze aim %s", serial(), ok ? "on: the laser follows the eyes" : "waiting for gazed (hand laser)");
+                    gaze_active_ = ok;
+                }
+            }
             // The device pose: where an Index controller held in this hand would be (games built for Index place their
             // hand from it; skeleton-driven games don't mind, since the skeleton is given relative to it). The
             // dashboard's laser is Meta's pointer ray (aim) on /pose/tip while the dashboard is open or no game runs
@@ -562,6 +665,13 @@ public:
                                  std::chrono::steady_clock::now().time_since_epoch()).count();
                 bool looking = last_look_ns_ != 0 && nn - last_look_ns_ < 150'000'000;
                 p.poseTimeOffset = looking ? 0.0 : -interp_predict_ms_ * 1e-3;
+            }
+            if (gaze_aim_ && (gaze_active_ || gaze_locked_ || gaze_hold_)) {
+                // The laser is attached to the hand device, so SteamVR's prediction from the hand's velocity swung
+                // the gaze laser around with the hand (user, 2026-12-14: "if I wave my hand around, the laser
+                // pointer moves"). In gaze aim the hand is held where it was sent.
+                for (int c = 0; c < 3; ++c) p.vecVelocity[c] = p.vecAngularVelocity[c] = 0;
+                p.poseTimeOffset = 0;
             }
             {   // Motion evenness (logged every 10 s): how fast the shown hand moves in each third of the time between
                 // camera frames, and how often a SteamVR frame's step jumps or stalls against the one before.
@@ -833,6 +943,17 @@ public:
         index_turn_deg_ = turn_deg;
     }
     void set_game_laser(bool pointer) { game_laser_aim_ = pointer; }
+    void set_gaze_start(float m) { gaze_start_m_ = std::clamp(m, 0.0f, 3.0f); }
+    void set_gaze_hide_beam(float f) { gaze_hide_frac_ = std::clamp(f, 0.0f, 0.98f); }
+    void set_gaze_drag(float gain, float deadzone_deg) {
+        gaze_drag_gain_ = std::clamp(gain, 0.0f, 5.0f);
+        gaze_drag_deadzone_deg_ = std::clamp(deadzone_deg, 0.0f, 20.0f);
+    }
+    void set_gaze_aim(bool on) {
+        if (on != gaze_aim_) log("%s gaze_aim %s", serial(), on ? "on" : "off");
+        gaze_aim_ = on;
+        if (!on) gaze_active_ = false;
+    }
     void set_grip(Vec3 offset_mm, Vec3 turn_deg) {
         grip_offset_mm_ = offset_mm;
         grip_turn_deg_ = turn_deg;
@@ -1253,6 +1374,17 @@ private:
     std::string render_model_ = "{fht}fht_hand_invisible";
     bool last_system_ = false, system_button_ = true;
     vr::VRInputComponentHandle_t tip_ = vr::k_ulInvalidInputComponentHandle;  // /pose/tip: the laser
+    float gaze_start_m_ = 0.5f, gaze_drag_gain_ = 1.0f, gaze_drag_deadzone_deg_ = 2.0f;
+    bool gaze_pinch_ = false, gaze_locked_ = false, gaze_lock_teach_ = false, gaze_hold_ = false;
+    Quat gaze_lock_{}, gaze_lock_raw_{}, gaze_hand0_{}, gaze_head0_{}, gaze_last_look_{}, gaze_hold_look_{}, gaze_hold_eyes_{};
+    std::chrono::steady_clock::time_point gaze_hold_until_{};
+    gazepinch::LessonWriter gaze_lessons_;
+    trolli::ModeReader mode_reader_;
+    gazepinch::HitReader hit_reader_;
+    float gaze_hide_frac_ = 0.9f;
+    std::deque<std::pair<std::chrono::steady_clock::time_point, Quat>> gaze_hist_;
+    bool gaze_aim_ = false, gaze_active_ = false;  // gazepinch: gaze_aim for this hand, and a fresh ray in use
+    gazepinch::RayReader gaze_reader_;
     bool game_laser_aim_ = true;  // game_laser: in a game /pose/tip = Meta's pointer ray (else the device pose)
     bool point_click_ = false;    // pointing_click: pointing also presses the thumbstick (else only touches it)
     bool tip_ok_ = false;
@@ -2009,6 +2141,14 @@ private:
             hands_[s]->set_render_model(cfg_.get_string(std::string("render_model_") + (s ? "right" : "left"), model));
             std::string dp = cfg_.get_string("device_pose", "auto");
             hands_[s]->set_game_laser(cfg_.get_string("game_laser", "pointer") != "hand");
+            {   // gazepinch: gaze_aim = off | right | left | both (which hand's laser follows the eyes)
+                const std::string ga = cfg_.get_string("gaze_aim", "off");
+                hands_[s]->set_gaze_aim(ga == "both" || ga == (s ? "right" : "left"));
+                hands_[s]->set_gaze_start(static_cast<float>(cfg_.get_double("gaze_aim_start_m", 0.5)));
+                hands_[s]->set_gaze_hide_beam(static_cast<float>(cfg_.get_double("gaze_hide_beam_frac", 0.9)));
+                hands_[s]->set_gaze_drag(static_cast<float>(cfg_.get_double("gaze_drag_gain", 1.0)),
+                                         static_cast<float>(cfg_.get_double("gaze_drag_deadzone_deg", 2.0)));
+            }
             hands_[s]->set_point_click(cfg_.get_int("pointing_click", 0) != 0);
             auto v3 = [&](const char* key) {
                 Vec3 v{0, 0, 0};

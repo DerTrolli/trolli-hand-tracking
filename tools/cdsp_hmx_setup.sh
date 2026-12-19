@@ -41,7 +41,7 @@ case "$cmd" in
 
   check)
     ok=1
-    have="$(sha256sum "$STOCK_CDSP" 2>/dev/null | awk '{print $1}')"
+    have="$(sha256sum "$STOCK_CDSP" 2>/dev/null | awk '{print $1}' || true)"
     if [ "$have" = "$EXPECTED_SHA256" ]; then echo "firmware hash: OK"; else echo "firmware hash: MISMATCH ($have)"; ok=0; fi
     PRE="$REPO_DIR/src/cdsp/prebuilt/$EXPECTED_SHA256"
     if [ -f "$PRE/hmx_kernel.bin" ] && [ -f "$PRE/patch.bin" ]; then echo "kernel: prebuilt for this firmware (no compiler needed)"

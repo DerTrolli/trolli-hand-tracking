@@ -2117,6 +2117,11 @@ private:
         cfg_.get_double("hand_model_finger_width", 100);
         cfg_.get_double("hand_ghost_body", 0.10);
         cfg_.get_double("hand_ghost_edge", 0.85);
+        cfg_.get_string("hand_guide_color_left", "auto");
+        cfg_.get_string("hand_guide_color_right", "auto");
+        cfg_.get_string("hand_guide_color_ok", "auto");
+        cfg_.get_double("hand_guide_body", 0.26);
+        cfg_.get_double("hand_guide_edge", 0.95);
         cfg_.get_int("hand_model_fade_ms", 150);
         cfg_.get_double("hand_model_hold_opacity", 0.35);
         cfg_.get_bool("hand_model_merge", true);

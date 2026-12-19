@@ -281,11 +281,11 @@ if(UNIX AND NOT APPLE)
     target_compile_definitions(fht-trackerd PRIVATE FHT_WITH_ORT)
     set_target_properties(fht-trackerd PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
     set_source_files_properties(src/backends/backend_factory.cpp PROPERTIES COMPILE_DEFINITIONS FHT_WITH_ORT)
-    # Model tests: MediaPipe's models in ncnn give what they give in ONNX Runtime (the release workflow runs it).
     # Steam Frame CDSP HMX accuracy & latency benchmark (compares cdsp_hmx vs ncnn_fp16/int8)
     add_executable(fht_hmx_bench tools/fht_hmx_bench.cpp)
     target_link_libraries(fht_hmx_bench PRIVATE fht_models)
     set_target_properties(fht_hmx_bench PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
+    # Model tests: MediaPipe's models in ncnn give what they give in ONNX Runtime (the release workflow runs it).
     add_executable(fht_model_tests tests/test_models.cpp)
     target_link_libraries(fht_model_tests PRIVATE fht_models)
     target_compile_definitions(fht_model_tests PRIVATE FHT_MEDIAPIPE_DIR="${CMAKE_SOURCE_DIR}/third_party/mediapipe")

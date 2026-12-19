@@ -45,13 +45,15 @@ inline bool parse_window(const std::string& text, Window& w) {
     for (char c : step)
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') w.step += c;
     w.step = w.step.substr(0, 32);
-    return w.mode != Mode::Off;
+    return w.mode != Mode::Off || mode == "off";  // "off" is a real window too: it switches an always-on finder off
 }
-// What actually runs: off unless the window is open now (until in (now, now + max_s]); capped by the setting.
-inline Mode effective_mode(Mode allowed, const Window& w, bool have_window, double now, double max_s) {
-    if (allowed == Mode::Off || !have_window || w.mode == Mode::Off) return Mode::Off;
-    if (!(w.until > now) || w.until - now > max_s) return Mode::Off;
-    return std::min(allowed, w.mode);
+// What actually runs. An open window (until in (now, now + max_s]) decides, capped by the setting; an "off" window
+// switches the finder off for its time. Without an open window: off, or with trolli_finder_always the setting itself.
+inline Mode effective_mode(Mode allowed, const Window& w, bool have_window, double now, double max_s, bool always = false) {
+    if (allowed == Mode::Off) return Mode::Off;
+    const bool open = have_window && w.until > now && w.until - now <= max_s;
+    if (open) return w.mode == Mode::Off ? Mode::Off : std::min(allowed, w.mode);
+    return always ? allowed : Mode::Off;
 }
 
 struct Box {

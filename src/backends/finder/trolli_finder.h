@@ -4,12 +4,15 @@
 //   trolli_finder_model, trolli_finder_threshold, trolli_finder_threads, trolli_finder_cameras,
 //   trolli_finder_side_min, trolli_finder_size_scale, trolli_finder_window, trolli_finder_window_max_s,
 //   trolli_finder_log, trolli_finder_need_seen, trolli_finder_still_px, trolli_finder_still_s,
-//   trolli_finder_min_presence
+//   trolli_finder_min_presence, trolli_finder_always
 //   (see config/handtracking.example.conf)
 // It only works while a time window is open: a small file (trolli_finder_window, default
 // /run/user/<uid>/fht-trolli-finder) holding "<shadow|assist|replace> <until, unix seconds> [step name]". Past "until", or
 // further ahead than trolli_finder_window_max_s, or without the file, it does nothing; a request for assist when the
 // setting says shadow runs as shadow. So every test switches itself off, and nothing needs a restart in between.
+// trolli_finder_always = 1 (default 0) is for a daily base build: without an open window the finder runs as the
+// setting says, all the time; a window still overrides it while open (an "off <until>" window switches it off, a
+// lower mode steps it down), and searches outside a window are logged only when the finder saw or tried something.
 //   shadow: runs on the same pictures as the palm detector and only logs (2 s summary + one JSON line per search);
 //           the hands found are exactly the old tracker's.
 //   assist: its confident left/right sets the side of each new hand it overlaps, and its boxes the palm detector
@@ -116,7 +119,7 @@ private:
     int size_ = 0, threads_ = 1;
     float thr_ = 0.3f, side_min_ = 0.8f, size_scale_ = 1.25f;
     double window_max_s_ = 120, still_px_ = 2, still_s_ = 5;
-    bool need_seen_ = true;
+    bool need_seen_ = true, always_ = false;
     float min_presence_ = 0;  // 0: the tracker's mediapipe_min_presence
     std::mutex run_m_, stat_m_, win_m_;
     Window window_;

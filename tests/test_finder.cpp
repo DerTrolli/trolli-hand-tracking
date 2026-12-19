@@ -133,7 +133,8 @@ static void test_window() {
     Window w;
     CHECK(parse_window("shadow 1000 right", w) && w.mode == Mode::Shadow && w.until == 1000 && w.step == "right");
     CHECK(parse_window("assist 1000.5", w) && w.mode == Mode::Assist && w.step.empty());
-    CHECK(!parse_window("off 1000", w));
+    CHECK(parse_window("off 1000", w) && w.mode == Mode::Off);  // a real window: switches an always-on finder off
+    CHECK(!parse_window("bogus 1000", w));
     CHECK(!parse_window("", w));
     CHECK(!parse_window("shadow soon", w));
     CHECK(parse_window("shadow 5 ri\"ght;$(x)", w) && w.step == "rightx");
@@ -158,6 +159,17 @@ static void test_window() {
     CHECK(effective_mode(Mode::Assist, rep, true, 1000, 120) == Mode::Assist);
     CHECK(effective_mode(Mode::Shadow, rep, true, 1000, 120) == Mode::Shadow);
     CHECK(effective_mode(Mode::Replace, open, true, 1000, 120) == Mode::Assist);
+    // trolli_finder_always: no window -> the setting; an open window still decides; setting off stays off.
+    Window none{}, off{Mode::Off, 1030, "base"};
+    CHECK(effective_mode(Mode::Replace, none, false, 1000, 120, true) == Mode::Replace);
+    CHECK(effective_mode(Mode::Replace, rep, true, 1031, 120, true) == Mode::Replace);   // window over: back to the setting
+    CHECK(effective_mode(Mode::Replace, rep, true, 800, 120, true) == Mode::Replace);    // window too far ahead: ignored
+    CHECK(effective_mode(Mode::Replace, shadow, true, 1000, 120, true) == Mode::Shadow); // a test steps it down
+    CHECK(effective_mode(Mode::Replace, off, true, 1000, 120, true) == Mode::Off);       // an off window switches it off
+    CHECK(effective_mode(Mode::Replace, off, true, 1031, 120, true) == Mode::Replace);
+    CHECK(effective_mode(Mode::Off, none, false, 1000, 120, true) == Mode::Off);
+    CHECK(effective_mode(Mode::Replace, off, true, 1000, 120) == Mode::Off);             // not always: as before
+    CHECK(effective_mode(Mode::Replace, none, false, 1000, 120) == Mode::Off);
 }
 
 static Box box_at(float cx, float cy, float side) {

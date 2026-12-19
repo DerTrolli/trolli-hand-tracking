@@ -3,18 +3,20 @@
 #
 #   finder.sh install DIR [--allow off|shadow|assist|replace]   tracker + bench + model from DIR (see below); default allow off
 #   finder.sh bench [RUNS]                              time the model (nobody wearing the headset)
-#   finder.sh step NAME [SECONDS] [shadow|assist|replace]       open a window for one test step (default 20 s, shadow), wait
+#   finder.sh step NAME [SECONDS] [off|shadow|assist|replace]       open a window for one test step (default 20 s, shadow), wait
 #                                                       for it to close by itself, then print what the finder saw
 #   finder.sh close                                     close any open window now
 #   finder.sh report [FILE]                             per-step table from the search log (today's by default)
-#   finder.sh allow off|shadow|assist|replace                   change what the tracker may do (restarts the tracker)
+#   finder.sh allow off|shadow|assist|replace [--always]        change what the tracker may do (restarts the tracker);
+#                                                       --always: runs without a window (daily base build), windows
+#                                                       still override it (step NAME SECONDS off = off for a while)
 #   finder.sh status
 #   finder.sh rollback                                  the tracker from before the install, trolli_* settings out
 #
 # DIR holds the CI artifact "fht-trackerd-patched" (fht-trackerd, fht_finder_bench, SHA256SUMS) and the model as
 # finder.onnx, with the training run's metrics.json as finder.json (threshold). Every step checks itself and stops
 # with FAIL on anything unexpected; install puts the old tracker back by itself if the new one doesn't come up.
-# The finder only ever runs inside a window (at most 60 s per step here), so a test can't be left on.
+# Without --always the finder only ever runs inside a window (at most 60 s per step here), so a test can't be left on.
 # Don't mix with install_patched.sh while a finder build is installed: roll back here first (each keeps its own backup).
 set -euo pipefail
 ROOT="$HOME/.local/share/frame-hand-tracking"
@@ -135,12 +137,17 @@ cmd_rollback() {
 }
 
 cmd_allow() {
-    local allow="${1:-}"
-    case "$allow" in off|shadow|assist|replace) ;; *) fail "usage: finder.sh allow off|shadow|assist|replace";; esac
+    local allow="${1:-}" always="${2:-}"
+    case "$allow" in off|shadow|assist|replace) ;; *) fail "usage: finder.sh allow off|shadow|assist|replace [--always]";; esac
+    case "$always" in ""|--always) ;; *) fail "usage: finder.sh allow off|shadow|assist|replace [--always]";; esac
     rm -f "$WINDOW"
-    set_conf_keys "trolli_finder = $allow"
-    restart_and_check || fail "the tracker isn't healthy after the restart (undo: $0 rollback)"
-    say "trolli_finder = $allow"
+    if [ -n "$always" ] && [ "$allow" != off ]; then
+        set_conf_keys "trolli_finder = $allow" "trolli_finder_always = 1"
+    else
+        set_conf_keys "trolli_finder = $allow"
+    fi
+    restart_and_check || fail "the tracker isn't healthy after the restart (undo: $0 allow off, or $0 rollback)"
+    say "trolli_finder = $allow${always:+, always on (no window needed)}"
 }
 
 cmd_bench() {
@@ -153,11 +160,11 @@ mode_rank() { case "$1" in shadow) echo 1;; assist) echo 2;; replace) echo 3;; *
 
 cmd_step() {
     local name="${1:-}" secs="${2:-20}" mode="${3:-shadow}"
-    [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || fail "usage: finder.sh step NAME [SECONDS] [shadow|assist|replace] (NAME: letters, digits, - _)"
+    [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || fail "usage: finder.sh step NAME [SECONDS] [off|shadow|assist|replace] (NAME: letters, digits, - _)"
     [[ "$secs" =~ ^[0-9]{1,3}$ ]] || fail "SECONDS: 3 to $MAX_STEP_S"
     secs=$((10#$secs))
     [ "$secs" -ge 3 ] && [ "$secs" -le "$MAX_STEP_S" ] || fail "SECONDS: 3 to $MAX_STEP_S"
-    case "$mode" in shadow|assist|replace) ;; *) fail "mode: shadow, assist or replace";; esac
+    case "$mode" in off|shadow|assist|replace) ;; *) fail "mode: off, shadow, assist or replace";; esac
     # replace (our finder alone, no palm detector) is the riskiest: at most 30 s per window.
     if [ "$mode" = replace ] && [ "$secs" -gt 30 ]; then fail "replace steps are at most 30 s"; fi
     local allowed

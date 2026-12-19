@@ -21,7 +21,7 @@ void touch_settings(const Config& cfg) {
                           "trolli_finder_cameras", "trolli_finder_side_min", "trolli_finder_size_scale",
                           "trolli_finder_window", "trolli_finder_window_max_s", "trolli_finder_log",
                           "trolli_finder_need_seen", "trolli_finder_still_px", "trolli_finder_still_s",
-                          "trolli_finder_min_presence"})
+                          "trolli_finder_min_presence", "trolli_finder_always"})
         (void)cfg.get_string(k, "");
 }
 
@@ -46,6 +46,7 @@ void TrolliFinder::init(const Config& cfg) {
     size_scale_ = static_cast<float>(std::clamp(cfg.get_double("trolli_finder_size_scale", 1.25), 0.5, 3.0));
     window_max_s_ = std::clamp(cfg.get_double("trolli_finder_window_max_s", 120), 1.0, 3600.0);
     need_seen_ = cfg.get_int("trolli_finder_need_seen", 1) != 0;
+    always_ = cfg.get_int("trolli_finder_always", 0) != 0;
     min_presence_ = static_cast<float>(std::clamp(cfg.get_double("trolli_finder_min_presence", 0), 0.0, 1.0));
     still_px_ = std::clamp(cfg.get_double("trolli_finder_still_px", 2), 0.0, 50.0);
     still_s_ = std::clamp(cfg.get_double("trolli_finder_still_s", 5), 0.5, 600.0);
@@ -91,9 +92,10 @@ void TrolliFinder::init(const Config& cfg) {
     impl_->in.shape = {1, 1, size_, size_};
     impl_->in.data.assign(static_cast<size_t>(size_) * size_, 0.0f);
     impl_->loaded = true;
-    std::fprintf(stderr, "fht-trackerd: trolli finder: %s loaded (%d px, threshold %.2f from %s); allowed up to %s, "
-                         "works only while %s holds an open window\n",
-                 model_path_.c_str(), size_, thr_, thr_from.c_str(), mode_name(allowed_), window_path_.c_str());
+    std::fprintf(stderr, "fht-trackerd: trolli finder: %s loaded (%d px, threshold %.2f from %s); allowed up to %s, %s %s\n",
+                 model_path_.c_str(), size_, thr_, thr_from.c_str(), mode_name(allowed_),
+                 always_ ? "always on (trolli_finder_always), a window still overrides it:" : "works only while this holds an open window:",
+                 window_path_.c_str());
 }
 
 std::string TrolliFinder::describe() const {
@@ -128,10 +130,13 @@ Mode TrolliFinder::mode_now() {
         have_window_ = f && std::getline(f, text) && parse_window(text, w);
         window_ = have_window_ ? w : Window{};
     }
-    Mode m = effective_mode(allowed_, window_, have_window_, static_cast<double>(std::time(nullptr)), window_max_s_);
+    const double now_s = static_cast<double>(std::time(nullptr));
+    Mode m = effective_mode(allowed_, window_, have_window_, now_s, window_max_s_, always_);
+    // A window that is over (or refused) names no step any more: always-on searches after it aren't logged as the test's.
+    if (!(have_window_ && window_.until > now_s && window_.until - now_s <= window_max_s_)) window_.step.clear();
     std::string step = m == Mode::Off ? "" : window_.step;
     if (m != last_mode_ || step != last_step_) {
-        std::fprintf(stderr, "fht-trackerd: trolli finder: %s%s%s\n", m == Mode::Off ? "window closed, off" : mode_name(m),
+        std::fprintf(stderr, "fht-trackerd: trolli finder: %s%s%s\n", m == Mode::Off ? (always_ ? "off (an off window is open)" : "window closed, off") : mode_name(m),
                      step.empty() ? "" : ", step ", step.c_str());
         last_mode_ = m;
         last_step_ = step;
@@ -223,6 +228,9 @@ void TrolliFinder::note(const SearchNote& n) {
             ours_alone_r_ += n.ours[i].p_right >= 0.5f;
         }
     if (log_dir_.empty()) return;
+    // Always on, outside a test window: only searches where the finder saw or tried something (the 2 s summary
+    // still counts every search), so a day of wearing doesn't fill the log with empty searches.
+    if (always_ && n.step.empty() && n.ours.empty() && n.tries.empty()) return;
     // One file per day (reopened when the day changes: the tracker runs for days), at most kLogCap bytes each.
     char day[16];
     std::time_t now_t = std::time(nullptr);

@@ -149,6 +149,17 @@ class Script(unittest.TestCase):
         self.assertTrue(open(self.conf).read().endswith("trolli_finder = off\n"))
         self.assertNotEqual(self.sh("allow", "maybe", ok=False).returncode, 0)
 
+    def test_allow_always_writes_both_keys_and_plain_allow_drops_it(self):
+        self.sh("allow", "replace", "--always")
+        conf = open(self.conf).read()
+        self.assertIn("trolli_finder = replace", conf)
+        self.assertIn("trolli_finder_always = 1", conf)
+        self.sh("allow", "replace")
+        self.assertNotIn("trolli_finder_always", open(self.conf).read())
+        self.sh("allow", "off", "--always")  # off never runs, so no always key
+        self.assertNotIn("trolli_finder_always", open(self.conf).read())
+        self.assertNotEqual(self.sh("allow", "replace", "--forever", ok=False).returncode, 0)
+
     def test_step_needs_allow_and_closes_window(self):
         p = self.sh("step", "right", "3", ok=False)
         self.assertIn("trolli_finder is not shadow/assist", p.stderr)

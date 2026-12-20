@@ -14,7 +14,7 @@ against `main`; `trolli/integrated` is the combined test build (upstream plus al
 | Stage | Where | Entry condition |
 |---|---|---|
 | 0. Idea / experiment | Test repo branch | None. Notes and offline scripts are fine. |
-| 1. Candidate | Fork: feature branch + **draft PR** to `main` | Touches UmeFrame code (tracker, driver, viewer); builds; offline tests pass; default is **off**. |
+| 1. Candidate | Fork: feature branch + **draft PR** to `main` | Touches UmeFrame code (tracker, driver, viewer); builds; offline tests pass; default is **off** for functional features (rule 2 below). |
 | 2. Integrated | Fork: branch added to `features.txt`, so it is in `trolli/integrated` | Stage 1 plus: merges cleanly with the other features, CI green on `trolli/integrated`. |
 | 3. Fork main | Fork: PR marked ready, merged | Stage 2 plus a passed headset test (below) and Trolli's go. |
 
@@ -32,7 +32,12 @@ Only when the change edits fork code: a patch to the tracker, driver or hand vie
 
 1. One feature per branch, named `claude/<topic>`, based on current fork `main`. Keep each PR small enough to review
    and to drop alone.
-2. Default behaviour is unchanged (feature off, or a setting that defaults to upstream's behaviour).
+2. Default behaviour is unchanged for **functional** features: anything that changes what the tracker does or how
+   you use it ships off, or with a setting that defaults to upstream's behaviour. Examples: the hand finder instead
+   of MediaPipe, the menu gesture (how you hold your hand to open it), gaze select, touch, the NPU backbone, and
+   anything that records data. **Visual-only** changes that leave tracking, gestures and input exactly as upstream
+   has them may default on, for example the 3D hands fix (it changes how the hands are drawn, not how they behave).
+   Such a PR says "visual only, on by default" and how to switch it off (Trolli, Dec 19).
 3. The PR body says: what it does, how to switch it off, what upstream already has (check upstream main and its open
    PRs first), and which test-repo doc holds the status.
 4. Port patches onto the **new** upstream; do not carry stale ones. A conflict with upstream is solved in the branch.
@@ -54,7 +59,7 @@ All of these, in order:
 ## Device-test rules (apply to every stage)
 
 - **No on-device test until builds, automated tests and smoke checks have passed.** No exceptions for "small" patches.
-- Never push and activate live. Installs never switch a feature on; the test switches it on.
+- Never push and activate live. Installs never switch a functional feature on; the test switches it on.
 - Announce each test first (what, how long, what to watch), time-box it (about 30 s for risky features) and let it
   switch itself off afterwards.
 - No heavy jobs on the Frame while it is worn; no installs while a game is running; hold Frame standby until an

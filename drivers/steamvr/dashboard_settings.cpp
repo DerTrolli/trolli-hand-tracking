@@ -288,7 +288,7 @@ private:
             return tracker_.get_string("backend", "auto") + "\n" + tracker_.get_string("umetrack_model", "");
         if (key == "fast_hands") return fast_hands_;
         if (key == "tracking_enabled") return tracker_.get_string("enabled", "1");
-        if (key == kRoomViewKey) return tracker_.get_bool(kRoomViewKey, true) ? "1" : "0";  // on by default
+        if (key == kRoomViewKey) return tracker_.get_bool(kRoomViewKey, false) ? "1" : "0";  // off by default
         return tracker_.get_string(key, "0");
     }
 
@@ -456,7 +456,7 @@ private:
         }
         it = changes.find(kRoomViewKey);
         if (it != changes.end())
-            stage(kRoomViewKey, std::get<bool>(it->second) ? "1" : "0", tracker_.get_bool(kRoomViewKey, true) ? "1" : "0");
+            stage(kRoomViewKey, std::get<bool>(it->second) ? "1" : "0", tracker_.get_bool(kRoomViewKey, false) ? "1" : "0");
         it = changes.find("umetrack_emm");
         if (it != changes.end() && has_motion_model_)
             stage("umetrack_emm", std::get<bool>(it->second) ? "1" : "0",
@@ -556,7 +556,7 @@ private:
             {"has_motion_model", has_motion_model_},
             {"tracking_enabled", displayed("tracking_enabled", enabled ? "1" : "0") == "1"},
             {"backend", displayed("backend", choice(backend(), {"auto", "meta", "umetrack", "mediapipe"}))},
-            {kRoomViewKey, displayed(kRoomViewKey, tracker_.get_bool(kRoomViewKey, true) ? "1" : "0") == "1"},
+            {kRoomViewKey, displayed(kRoomViewKey, tracker_.get_bool(kRoomViewKey, false) ? "1" : "0") == "1"},
             {"umetrack_emm", displayed("umetrack_emm", tracker_.get_bool("umetrack_emm", false) ? "1" : "0") == "1"},
             {"fast_hands", displayed("fast_hands", choice(fast_hands_, {"off", "auto", "60", "90"}))},
             {"hand_model", choice(lower(driver_.get_string("hand_model", "ghost")), {"ghost", "solid", "capsules", "glove", "off"})},

@@ -8,6 +8,7 @@
 #include <string>
 
 #include "common/udp.h"
+#include "common/active_model.h"
 #include "common/config.h"
 #include "common/cpu_place.h"
 #include "common/synthetic_hand.h"
@@ -2281,6 +2282,17 @@ static void test_hand_motion_filter() {
     }
 }
 
+// The PC's UmeFrame version check for the settings page (from the version in the PC driver's hello).
+static void test_pc_mismatch() {
+    CHECK(pc_mismatch(0, 5).empty());                // no PC heard: nothing to say
+    CHECK(pc_mismatch(5, 5).empty());                // same version
+    CHECK(pc_mismatch(1, 5) == "pc_older");          // drivers before v5 packets send 1
+    CHECK(pc_mismatch(6, 5) == "pc_newer");
+    CHECK(pc_mismatch_note("pc_older").find("older") != std::string::npos);
+    CHECK(pc_mismatch_note("pc_newer").find("newer") != std::string::npos);
+    CHECK(pc_mismatch_note("").empty());
+}
+
 static void test_display_velocity() {
     using upsampler::Quatd;
     using upsampler::Vec3d;
@@ -2353,6 +2365,7 @@ int main() {
     test_one_euro();
     test_hand_reconstructor();
     test_hand_motion_filter();
+    test_pc_mismatch();
     test_display_velocity();
     test_synthetic_hand();
     test_skeleton();

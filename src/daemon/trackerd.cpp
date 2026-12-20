@@ -242,6 +242,7 @@ int main(int argc, char** argv) {
     const bool test_source = backend_override == "synthetic" || backend_override == "null";
     auto backend = test_source ? make_test_tracker(backend_override == "synthetic") : make_tracker();
     clear_active_model();
+    write_pc_mismatch("");
     if (!backend) {
         log("No ONNX Runtime in this build. Running without hands.");
         backend = make_test_tracker(false);
@@ -899,6 +900,7 @@ int main(int argc, char** argv) {
     int timing_bad = 0, head_resumes_seen = 0;  // rig index -> last frame
     uint64_t token = 0, frames = 0, scene = 0, dark = 0;
     auto start = Clock::now(), last_stats = start, last_reload = start;
+    std::string pc_note;  // the PC's UmeFrame doesn't match (fht-trackerd.pc, for the settings page)
     Clock::time_point ready_at{};  // when the backend started (the settings check waits for it to read its own)
     // Settings read only when the backend starts: changing them live does nothing until the tracker restarts.
     const char* restart_keys[] = {"backend", "umetrack_model", "umetrack_threads", "umetrack_hand_scale",
@@ -1165,6 +1167,14 @@ int main(int argc, char** argv) {
         if (now - last_reload > std::chrono::seconds(1)) {
             last_reload = now;
             if (uint32_t pc = head_feed.pc_address(); pc && pc != out.last_found) out.configure(cfg, pc);
+            if (std::string n = pc_mismatch(head_feed.pc_version(), wire::kCompactVersion); n != pc_note) {
+                pc_note = n;
+                write_pc_mismatch(n);
+                if (!n.empty())
+                    log("the PC's UmeFrame driver reads version %u hand packets and this Frame sends %u: install the same "
+                        "UmeFrame version on both (no hands over Steam Link until then)",
+                        (unsigned)head_feed.pc_version(), (unsigned)wire::kCompactVersion);
+            }
             if (cfg.reload_if_changed()) {
                 log("config reloaded");
                 for (int i = 0; i < kRestartKeys; ++i)
@@ -1336,6 +1346,7 @@ int main(int argc, char** argv) {
     worker.join();
     if (auto_rate_on) request_auto_camera_rate(fast_choice, modeswitch, AutoCameraRate::Rate::Normal);
     clear_active_model();
+    write_pc_mismatch("");
     log("stopped");
     return 0;
 }

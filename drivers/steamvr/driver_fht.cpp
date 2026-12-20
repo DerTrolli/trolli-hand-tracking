@@ -1141,7 +1141,8 @@ public:
                 hello_ips_ = UdpSocket::local_ipv4();
                 hello_ips_at_ = now;
             }
-            wire::Hello hi{wire::kHelloMagic, 1, sizeof(wire::Hello)};
+            // The version lets the Frame's settings page say when the two sides need the same UmeFrame.
+            wire::Hello hi{wire::kHelloMagic, wire::kCompactVersion, sizeof(wire::Hello)};
             head_tx_.send_to(&hi, sizeof(hi), 0xFFFFFFFFu, head_port_);
             for (uint32_t ip : hello_ips_) head_tx_.send_to(&hi, sizeof(hi), ip | 0xFFu, head_port_);
             if (!hello_logged_) {

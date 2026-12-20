@@ -140,7 +140,7 @@ constexpr size_t kHeadPoseV1Size = 48;  // up to controller_pos: what older driv
 constexpr uint32_t kHelloMagic = 0x50544846;  // "FHTP"
 struct Hello {
     uint32_t magic;
-    uint16_t version;  // 1
+    uint16_t version;  // the hand packet version this PC's driver reads (kCompactVersion); 1 from drivers before v5
     uint16_t size;
 };
 

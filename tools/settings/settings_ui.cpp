@@ -99,6 +99,7 @@ struct Page::Impl {
     double next_poll = 0, next_status = 0;
     int running = -1;
     std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
+    std::string pc;      // the PC's UmeFrame doesn't match (fht-trackerd.pc): pc_older, pc_newer or ""
     int prediction = 50;
     bool in_update = false, changed = true;
     std::string fast;  // tracking frequency now: off | auto | 60 | 90 (45: left by 1.1.x in XRService's file)
@@ -196,10 +197,13 @@ struct Page::Impl {
             card.shown = card.id == tab;
             std::vector<Row>& rows = card.rows;
             if (card.id == "tracking") {
-                rows.push_back(toggle("enabled", "Hand tracking",
-                                      enabled ? "On. Turning it off asks first: your hands stop working"
-                                              : "Off: no hands until it's back on",
-                                      enabled));
+                Row on = toggle("enabled", "Hand tracking",
+                                enabled ? "On. Turning it off asks first: your hands stop working"
+                                        : "Off: no hands until it's back on",
+                                enabled);
+                // Steam Link needs the same UmeFrame on both sides (the PC's driver says which version it reads).
+                if (std::string n = fht::pc_mismatch_note(pc); !n.empty()) on.note = n;
+                rows.push_back(on);
                 std::string b = backend_choice();
                 Row m = choice("backend", "Tracking models", "Auto will pick the best model available, in order: Meta, UmeTrack.", b,
                                {{"auto", "Auto"}, {"meta", "Meta’s"}, {"umetrack", "UmeTrack"}});
@@ -602,9 +606,11 @@ bool Page::tick(double now) {
         d->next_status = now + 3;
         int r = d->hooks.tracker_running();
         std::string a = r == 1 ? fht::read_active_model() : "";
-        if (r != d->running || a != d->active) {
+        std::string pc = r == 1 ? fht::read_pc_mismatch() : "";
+        if (r != d->running || a != d->active || pc != d->pc) {
             d->running = r;
             d->active = a;
+            d->pc = pc;
             d->rebuild();
         }
     }
@@ -622,6 +628,8 @@ void Page::show(const std::string& what) {
         d->running = 1;
         d->active = what.substr(7);
         d->hooks.tracker_running = nullptr;
+    } else if (what.rfind("pc:", 0) == 0) {  // previews: as if the PC's UmeFrame didn't match
+        d->pc = what.substr(3);
     } else if (what == "pending") { d->tab = "tracking"; d->pending["backend"] = "umetrack"; }
     // Tests: what a click does. toggle:KEY, choose:KEY:ID, action:NAME
     else if (what.rfind("toggle:", 0) == 0) d->on_toggle(what.substr(7));

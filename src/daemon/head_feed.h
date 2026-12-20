@@ -74,6 +74,9 @@ public:
     // The PC running our driver (IPv4, host byte order), from its hello or its head poses, if heard from within
     // max_age_ns; 0 if not.
     uint32_t pc_address(int64_t max_age_ns = 10'000'000'000) const;
+    // The hand packet version that PC's driver reads, from its hello (1 from drivers before compact v5 packets); 0 if
+    // it hasn't said within max_age_ns.
+    uint16_t pc_version(int64_t max_age_ns = 10'000'000'000) const;
     // Which PC to use when several announce themselves (two setups on one network): the current one while it keeps
     // announcing (5 s); otherwise, or if this Frame has a connection open to another one and none to the current one
     // (Steam Link streams from it), that one. No settings needed.
@@ -105,6 +108,8 @@ private:
     bool from_local_ = true;
     std::atomic<uint32_t> pc_addr_{0};
     std::atomic<int64_t> pc_at_{0};
+    std::atomic<uint16_t> pc_version_{0};
+    std::atomic<int64_t> pc_version_at_{0};
 };
 
 }  // namespace fht

@@ -8,13 +8,15 @@
 #include <string>
 
 #include "common/udp.h"
+#include "common/active_model.h"
 #include "common/config.h"
 #include "common/cpu_place.h"
 #include "common/synthetic_hand.h"
 #include "gestures/gestures.h"
-#include "gestures/powered_one_euro.h"
+#include "gestures/velocity_one_euro.h"
 #include "backends/backend.h"
 #include "backends/mediapipe/hand_fusion.h"
+#include "backends/umetrack/hand_motion_filter.h"
 #include "backends/umetrack/ume_geometry.h"
 #include "common/camera_model.h"
 #include "common/frame_calibration.h"
@@ -23,9 +25,11 @@
 #include "daemon/frame_sets.h"
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
-#include "gestures/angular_velocity.h"
 #include "output/controller_handover.h"
+#include "output/display_velocity.h"
+#include "output/hand_reconstructor.h"
 #include "output/hand_processor.h"
+#include "output/sender_clock.h"
 #include "output/packet.h"
 #include "output/steamvr_skeleton.h"
 #include "../tools/hand_skin.h"
@@ -456,14 +460,7 @@ static void test_packet() {
     l.buttons = wire::kIndexPinch | wire::kSystem;
     r.hand.tracked = false;
     wire::Packet p = make_packet(l, r, 42, 123);
-    wire::Packet q;
-    CHECK(read_packet(&p, sizeof(p), q));
-    CHECK(q.sequence == 42 && q.hands[0].tracked && !q.hands[1].tracked);
-    CHECK(q.hands[0].buttons == (wire::kIndexPinch | wire::kSystem));
-    HandState back = to_hand_state(q.hands[0]);
-    CHECK(distance(back.pos(Joint::IndexTip), l.hand.pos(Joint::IndexTip)) < 1e-6f);
-    CHECK(!read_packet(&p, sizeof(p) - 1, q));
-    // The compact form (what's sent since 2026-12-07): one network packet, joints within 0.02 mm, rotations within
+    // Compact v5 fits in one network packet, joints within 0.02 mm, rotations within
     // ~0.01 deg, aim and palm exact.
     uint8_t buf[kWireBytes];
     int n = encode_packet(p, buf);
@@ -487,11 +484,17 @@ static void test_packet() {
     CHECK(c.hands[0].aim.px == p.hands[0].aim.px && c.hands[0].joints[0].pose.pz == p.hands[0].joints[0].pose.pz);
     buf[4] = 9;  // another version
     CHECK(!read_packet(buf, n, c));
-    p.magic = 0;
-    CHECK(!read_packet(&p, sizeof(p), q));
+    buf[4] = wire::kCompactVersion;
+    buf[0] = 0;
+    CHECK(!read_packet(buf, n, c));
 }
 
 static Quat conj_q(Quat q) { return {q.w, -q.x, -q.y, -q.z}; }
+static float quat_angle_deg(Quat a, Quat b) {
+    // From the difference's vector part (asin), which keeps float precision near zero, unlike acos of the dot.
+    const Quat d = a * conj_q(b);
+    return 2 * std::asin(std::min(1.0f, std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z))) * 57.2958f;
+}
 
 static void test_palm_shape_keeps_spread() {
     // palm_shape only tilts the palm bones towards the palm: the knuckles' spread across the hand stays as tracked.
@@ -635,12 +638,57 @@ static void test_wrist_turn() {
 
 static void test_index_device_pose() {
     // The wrist bone, seen from the Index-style device pose, sits at Valve's reference offset (and the skeleton built
-    // on that device pose still lands on the tracked joints).
+    // on that device pose still lands on the tracked joints). The pose splits into the wrist bone (SteamVR's
+    // vecPosition / qRotation) and a fixed offset (driverFromHead), which compose to the same device pose as before.
+    auto turn = [](Vec3 axis, float deg) { return aa(axis, deg * 0.0174533f); };
     for (Side side : {Side::Right, Side::Left}) {
         HandState h = make_synthetic_hand(side, Pose{{0.1f, -0.2f, -0.4f}, aa({0.3f, 1, 0.2f}, 0.8f)}, {0.3f, 0.2f}, 0);
         SkeletonFix f = default_skeleton_fix(side);
-        Pose dev = index_device_pose(h, f);
         const Pose& w = h.joints[static_cast<int>(Joint::Wrist)].pose;
+        {
+            // Composed with offset_mm / turn_deg, as the device pose was computed in one piece before the split
+            // (the left hand with the mirrored nudge).
+            const Vec3 nudge_mm{12, -7, 20}, nudge_deg{10, -25, 40};
+            const bool left = side == Side::Left;
+            const Vec3 off_mm = left ? Vec3{-nudge_mm.x, nudge_mm.y, nudge_mm.z} : nudge_mm;
+            const Vec3 turn_deg = left ? Vec3{nudge_deg.x, -nudge_deg.y, -nudge_deg.z} : nudge_deg;
+            const Vec3 lp{left ? -0.034038f : 0.034038f, 0.036503f, 0.164722f};
+            const Quat lq = left ? Quat{-0.055147f, -0.078608f, -0.920279f, 0.379296f}
+                                 : Quat{-0.055147f, -0.078608f, 0.920279f, -0.379296f};
+            const Quat wr = w.orientation * f.wrist;
+            Quat r = wr * conj_q(lq);
+            const Vec3 pos = w.position - rotate(r, lp) + rotate(r, off_mm * 0.001f);
+            r = r * turn({1, 0, 0}, turn_deg.x) * turn({0, 1, 0}, turn_deg.y) * turn({0, 0, 1}, turn_deg.z);
+            const DevicePose split = index_device_pose(h, f, nudge_mm, nudge_deg);
+            CHECK(distance(split.origin.position, w.position) < 1e-6f);  // the origin is the wrist bone
+            CHECK(quat_angle_deg(split.origin.orientation, wr) < 0.01f);
+            const Pose dev = split.composed();
+            CHECK(distance(dev.position, pos) < 1e-5f);
+            CHECK(quat_angle_deg(dev.orientation, r) < 0.01f);
+            // driverFromHead as SteamVR applies it: position + rotation * offset, rotation * offset rotation.
+            const Vec3 steamvr = split.origin.position + rotate(split.origin.orientation, split.offset.position);
+            CHECK(distance(steamvr, dev.position) < 1e-6f);
+            CHECK(std::fabs(length(split.offset.position) - length(off_mm * 0.001f - lp)) < 1e-5f);  // rigid
+        }
+        {
+            // The nudge, seen from the un-nudged device pose, is the right hand's mirror image on the left (x offset
+            // and y, z turns negated), and as given on the right.
+            const Vec3 off_mm{12, -7, 20}, turn_deg{10, -25, 40};
+            auto nudge = [&](const HandState& hand) {
+                return inverse(index_device_pose(hand, f).composed()) *
+                       index_device_pose(hand, f, off_mm, turn_deg).composed();
+            };
+            HandState right = h;
+            right.side = Side::Right;
+            const Pose r = nudge(right);
+            const Pose n = nudge(h);
+            const float mx = side == Side::Left ? -1.0f : 1.0f;
+            CHECK(distance(n.position, Vec3{mx * r.position.x, r.position.y, r.position.z}) < 1e-5f);
+            CHECK(quat_angle_deg(n.orientation, Quat{r.orientation.w, r.orientation.x, mx * r.orientation.y,
+                                                     mx * r.orientation.z}) < 0.01f);
+            CHECK(distance(r.position, off_mm * 0.001f) < 1e-5f);  // in the controller's frame
+        }
+        Pose dev = index_device_pose(h, f).composed();
         Vec3 local = rotate(conj_q(dev.orientation), w.position - dev.position);
         float mx = side == Side::Left ? -1.0f : 1.0f;
         CHECK(distance(local, Vec3{0.034038f * mx, 0.036503f, 0.164722f}) < 1e-4f);
@@ -892,6 +940,29 @@ static void test_processor_pose_only_keeps_pinch() {
     frame(180, 1, false);
     for (int ms = 210; ms <= 420; ms += 30) f = frame(ms, 1, true);
     CHECK((f.buttons & wire::kIndexPinch) == 0);  // held past 200 ms of pose-only frames: released
+}
+
+static void test_sender_clock() {
+    // Delivery of 5-8 ms with a clock difference of 1 s; now and then a quicker (3 ms) or very late (80 ms) packet.
+    SenderClock c;
+    const int64_t diff = 1'000'000'000;
+    int64_t t = 0;
+    for (int i = 0; i < 300; ++i) {
+        t += 11'000'000;
+        c.observe(t, t + diff + (5 + i % 4) * 1'000'000LL);
+    }
+    CHECK(std::fabs(c.offset_ms() - 1005.0) < 1.0);  // settled near the quickest delivery
+    const double before = c.offset_ms();
+    t += 11'000'000;
+    c.observe(t, t + diff + 3'000'000);  // a quicker packet: eased in, not taken at once
+    CHECK(before - c.offset_ms() <= 0.1 + 1e-9);
+    const double settled = c.offset_ms();
+    t += 11'000'000;
+    c.observe(t, t + diff + 80'000'000);  // a late packet doesn't move it
+    CHECK(c.offset_ms() == settled);
+    t += 11'000'000;
+    CHECK(c.observe(t, t + 2 * diff));  // a jump of over 500 ms starts over
+    CHECK(std::fabs(c.offset_ms() - 2000.0) < 1e-6);
 }
 
 static void test_processor_hybrid_pinch() {
@@ -1444,18 +1515,10 @@ static void test_thumb_scale() {
     CHECK(std::fabs(c[1].x - (0.06f + 0.09f * 1.5f)) < 1e-5f);  // index tip 9 cm past its knuckle -> 13.5 cm
 }
 
-static void test_powered_one_euro() {
-    // Meta's VR V204 root-position cutoff curve, worked example from our study of Meta's filter.
-    PoweredParams rp = meta_hand_filter_preset("vr").root_pos;
-    CHECK(std::fabs(rp.cutoff(0.0f) - 0.6f) < 0.05f);
-    CHECK(std::fabs(rp.cutoff(0.1f) - 2.8f) < 0.2f);
-    CHECK(std::fabs(rp.cutoff(0.5f) - 19.0f) < 1.5f);
-    CHECK(std::fabs(rp.cutoff(1.0f) - 64.0f) < 4.0f);
-    PoweredParams parsed;
-    CHECK(parsed.parse("0.6, 5, 7.5, 3.5, 1, 0.88, 3") && std::fabs(parsed.beta - 7.5f) < 1e-6f);
-    CHECK(!parsed.parse("1, 2, 3"));
+static void test_velocity_one_euro() {
+    PoweredOneEuroParams<float> rp = kPointerPosition;
     // Still hand with 2 mm noise at 30 Hz: the output moves far less than the input.
-    PoweredOneEuroVec3 f(rp);
+    VelocityOneEuroVec3 f(rp);
     uint32_t seed = 7;
     auto noise = [&] { seed = seed * 1664525u + 1013904223u; return ((seed >> 8) / 16777216.0f - 0.5f) * 0.004f; };
     float in_var = 0, out_var = 0;
@@ -1473,7 +1536,7 @@ static void test_powered_one_euro() {
     for (int i = 0; i < 60; ++i) y = f.filter({i * 0.0333f, 0, 0}, int64_t(i) * 33'333'333);
     CHECK(std::fabs(y.x - 59 * 0.0333f) < 0.03f);
     // Rotations: settle on a held rotation, and follow a steady turn.
-    PoweredOneEuroQuat q(meta_hand_filter_preset("vr").root_rot);
+    VelocityOneEuroQuat q(kPointerRotation);
     Quat target = aa({0, 1, 0}, 1.0f), out{};
     for (int i = 0; i < 300; ++i) out = q.filter(i == 0 ? Quat{} : target, int64_t(i) * 33'333'333);
     CHECK(std::fabs(out.w * target.w + out.x * target.x + out.y * target.y + out.z * target.z) > 0.999f);
@@ -1641,32 +1704,7 @@ static void test_controller_handover() {
         CHECK(e.update(t + i * 100ms, true, Vec3{0.004f * (i % 2), 1, 0}, still, true, Vec3{0.6f, 1, 0}));
 }
 
-static void test_angular_velocity() {
-    Vec3 v{0.3f, -0.2f, 0.5f};
-    Vec3 back = quat_log(quat_exp(v));
-    CHECK_NEAR(back.x, 0.3, 1e-5);
-    CHECK_NEAR(back.y, -0.2, 1e-5);
-    CHECK_NEAR(back.z, 0.5, 1e-5);
-    // Turning at 2 rad/s about z, sampled at 30 Hz: the estimate settles at 2 rad/s.
-    AngularVelocity av;
-    av.set(8, 8);
-    int64_t step = 33'333'333;
-    Vec3 w;
-    for (int i = 0; i < 30; ++i) w = av.update(quat_exp(Vec3{0, 0, 2.0f * i / 30.0f}), i * step);
-    CHECK_NEAR(w.z, 2.0, 0.05);
-    CHECK_NEAR(length(Vec3{w.x, w.y, 0}), 0.0, 1e-4);
-    CHECK_NEAR(av.update(quat_exp(Vec3{0, 0, 2.0f * 29 / 30.0f}), 29 * step).z, w.z, 1e-6);  // same frame: no change
-    // Predicting 50 ms ahead turns 0.1 rad further.
-    Quat ahead = quat_exp(w * 0.05f) * quat_exp(Vec3{0, 0, 2.0f * 29 / 30.0f});
-    CHECK_NEAR(quat_log(ahead).z, 2.0 * 29 / 30 + 0.1, 0.005);
-    // A 90 degree jump in one frame is a tracking jump: clamped to the max speed.
-    AngularVelocity j;
-    j.set(1000, 8);
-    j.update(Quat{}, 0);
-    CHECK(length(j.update(quat_exp(Vec3{1.57f, 0, 0}), step)) <= 8.0f + 1e-3f);
-}
-
-static void test_backend_choice() {
+static void test_tracking_model() {
     namespace fs = std::filesystem;
     fs::path dir = fs::temp_directory_path() / "fht_test_models";
     fs::remove_all(dir);
@@ -1676,37 +1714,27 @@ static void test_backend_choice() {
                     std::string* finder = nullptr) {
         Config c;
         c.parse("umetrack_models = " + dir.string() + "\n" + extra);
-        std::string note;
-        std::string b = resolve_backend(choice, c, note);
+        bool meta = select_tracking_model(choice, c);
         if (model) *model = c.get_string("umetrack_model", "");
         if (finder) *finder = c.get_string("mediapipe_hand_finder", "");
-        return b;
+        return meta;
     };
     std::string m, f;
-    CHECK(pick("auto", "") == "mediapipe");  // nothing installed
+    CHECK(!pick("auto", ""));  // nothing installed
     touch("umetrack_hand_model.json");       // UmeTrack as the installer puts it (its own skeleton name)
     touch("umetrack_1view_int8.onnx");
     touch("umetrack_2view_int8.onnx");
-    CHECK(pick("auto", "", &m, &f) == "umetrack" && m == "int8" && f == "palm");
+    CHECK(!pick("auto", "", &m, &f) && m == "int8" && f == "palm");
     touch("fwdpe_1view_int8.onnx");
     touch("fwdpe_2view_int8.onnx");
-    CHECK(pick("auto", "", &m) == "umetrack" && m == "int8");  // Meta's models without Meta's hand: not Meta
+    CHECK(!pick("auto", "", &m) && m == "int8");  // Meta's models without Meta's hand: not Meta
     touch("hand_model.json");
-    CHECK(pick("auto", "", &m, &f) == "umetrack" && m == "meta_int8" && f.empty());
-    {  // what's tried when a backend doesn't start
-        Config c;
-        c.set("umetrack_model", "meta_int8");
-        CHECK(fallback_backend("umetrack", c) == "umetrack");
-        c.set("umetrack_model", "int8");
-        CHECK(fallback_backend("umetrack", c) == "mediapipe");
-        CHECK(fallback_backend("mediapipe", c).empty());
-    }
-    CHECK(pick("umetrack", "", &m) == "umetrack" && m == "int8");                       // asked for UmeTrack
-    CHECK(pick("umetrack", "umetrack_model = int8_fine\n", &m) == "umetrack" && m == "int8_fine");
-    CHECK(pick("umetrack", "umetrack_model = meta_int8\n", &m, &f) == "umetrack" && m == "meta_int8" && f.empty());
-    CHECK(pick("meta", "umetrack_model = meta\n", &m) == "umetrack" && m == "meta");
-    CHECK(pick("umetrack", "mediapipe_hand_finder = auto\n", &m, &f) == "umetrack" && f == "auto");  // user's own
-    CHECK(pick("synthetic", "") == "synthetic");
+    CHECK(pick("auto", "", &m, &f) && m == "meta_int8" && f.empty());
+    CHECK(!pick("umetrack", "", &m) && m == "int8");                       // asked for UmeTrack
+    CHECK(!pick("umetrack", "umetrack_model = int8_fine\n", &m) && m == "int8_fine");
+    CHECK(pick("umetrack", "umetrack_model = meta_int8\n", &m, &f) && m == "meta_int8" && f.empty());
+    CHECK(pick("meta", "umetrack_model = meta\n", &m) && m == "meta");
+    CHECK(!pick("umetrack", "mediapipe_hand_finder = auto\n", &m, &f) && f == "auto");  // user's own
     fs::remove_all(dir);
 }
 
@@ -1979,6 +2007,7 @@ static void test_conf_file() {
     std::ifstream f(p);
     std::stringstream ss;
     ss << f.rdbuf();
+    f.close();  // Windows needs the reader closed before replacing this file.
     CHECK(ss.str() == "# top comment\nenabled = 0\n# umetrack_model = int8\numetrack_model = meta_int8\n"
                       "passthrough_pinch = 1  # live\nnew_key = 5\n");
     ConfFile again(p);
@@ -1995,6 +2024,7 @@ static void test_conf_file() {
     std::ifstream f2(p);
     std::stringstream s2;
     s2 << f2.rdbuf();
+    f2.close();
     CHECK(s2.str() == "# top comment\nenabled = 1\npassthrough_pinch = 0  # edited elsewhere\n");
     fs::remove(p);
 }
@@ -2019,18 +2049,324 @@ static void test_camtap_stride() {
     CHECK(camtap::luma_stride(b) == 1056);
 }
 
+// The display-time reconstructor, fed a simulated stream: 90 Hz hand samples that arrive 25 ms after capture, shown
+// on a 120 Hz display that asks for the hand 20 ms ahead. Checks what PR #20 promises rather than exact numbers.
+static void test_hand_reconstructor() {
+    using namespace upsampler;
+    const int64_t frame = 11'111'111, display = 8'333'333, arrive = 25'000'000, ahead = 20'000'000;
+    const double speed = 0.5, spin = 2.0;  // m/s along x, rad/s about y
+    auto body_at = [&](int64_t t) {
+        Body b;
+        b.position = {speed * t * 1e-9, 0, 0};
+        b.rotation = exp_rotation({0, spin * t * 1e-9, 0});
+        return b;
+    };
+    auto sample_at = [&](int64_t t) {
+        Sample s;
+        s.t_ns = t;
+        s.pose = body_at(t);
+        s.v = {speed, 0, 0};
+        s.w = {0, spin, 0};
+        return s;
+    };
+    // Runs `seconds` of the stream and returns the last few shown poses with their display times and leads.
+    struct Shown { int64_t t; Body body; double lead; };
+    auto run = [&](HandReconstructor& r, double seconds) {
+        std::vector<Shown> shown;
+        int64_t next_sample = 0, latest = -1;
+        for (int64_t now = 0; now < static_cast<int64_t>(seconds * 1e9); now += display) {
+            while (next_sample + arrive <= now) {
+                CHECK(r.on_sample(sample_at(next_sample)));
+                latest = next_sample;
+                next_sample += frame;
+            }
+            if (latest < 0) continue;
+            const int64_t t = now + ahead;
+            if (auto b = r.query(t)) shown.push_back({t, *b, (t - latest) * 1e-9});
+        }
+        return shown;
+    };
+
+    // Moving hand at 0%, 50% and 100% prediction: the hand is shown as it was `lag` seconds before display time,
+    // where lag goes from the whole delay (base: the largest recent lead) at 0% to 15 ms at 100%.
+    for (const double strength : {0.0, 0.5, 1.0}) {
+        HandReconstructor r;
+        r.set_prediction_strength(strength);
+        const auto shown = run(r, 3.0);
+        CHECK(shown.size() > 300);
+        double base = 0;
+        for (size_t i = shown.size() - 7; i < shown.size(); ++i) base = std::max(base, shown[i].lead);
+        const double lag = base - strength * (base - 0.015);
+        const auto& last = shown.back();
+        CHECK_NEAR(last.body.position.x, speed * (last.t * 1e-9 - lag), 0.0005);
+        const Quatd want = exp_rotation({0, spin * (last.t * 1e-9 - lag), 0});
+        CHECK(norm(rotvec(conj(want) * last.body.rotation)) < 0.002);
+        // Smooth on a display faster than the samples: every displayed frame moves by the same step (no 90/120 Hz
+        // judder, which shows up as alternating short and long steps).
+        for (size_t i = shown.size() - 24; i < shown.size(); ++i) {
+            const double step = shown[i].body.position.x - shown[i - 1].body.position.x;
+            CHECK_NEAR(step, speed * display * 1e-9, 0.0001);
+        }
+    }
+
+    // A still hand stays exactly where it is, joints included, whatever the prediction strength.
+    {
+        HandReconstructor r;
+        r.set_prediction_strength(1.0);
+        Sample s;
+        s.pose.position = {0.1, -0.2, -0.3};
+        s.pose.rotation = exp_rotation({0.3, 0.2, 0.1});
+        s.pose.locals[7] = exp_rotation({0.4, 0, 0});
+        std::optional<Body> b;
+        for (int i = 0; i < 90; ++i) {
+            s.t_ns = i * frame;
+            CHECK(r.on_sample(s));
+            b = r.query(s.t_ns + 45'000'000);
+        }
+        CHECK(b.has_value());
+        CHECK(norm(b->position - s.pose.position) < 1e-6);
+        CHECK(norm(rotvec(conj(s.pose.rotation) * b->rotation)) < 1e-6);
+        CHECK(norm(rotvec(conj(s.pose.locals[7]) * b->locals[7])) < 1e-6);
+    }
+
+    // No hand before the first sample, after untracked(), or after a reset; the first sample after any of them is
+    // shown as measured, with nothing carried over from the old motion.
+    {
+        HandReconstructor r;
+        CHECK(!r.query(0).has_value());
+        run(r, 1.0);
+        r.untracked();
+        CHECK(!r.query(2'000'000'000).has_value());
+        auto s = sample_at(2'000'000'000);
+        CHECK(r.on_sample(s));
+        auto b = r.query(s.t_ns + 45'000'000);
+        CHECK(b.has_value() && norm(b->position - s.pose.position) < 1e-9);
+    }
+
+    // A gap in the samples (over 80 ms) restarts the same way: the hand jumps to where it is now instead of
+    // sliding there along a stale segment.
+    {
+        HandReconstructor r;
+        r.set_prediction_strength(1.0);
+        for (int i = 0; i < 30; ++i) {
+            CHECK(r.on_sample(sample_at(i * frame)));
+            r.query(i * frame + 45'000'000);
+        }
+        auto s = sample_at(29 * frame + 100'000'000);
+        s.pose.position = {1.0, 0, 0};
+        CHECK(r.on_sample(s));
+        auto b = r.query(s.t_ns + 45'000'000);
+        CHECK(b.has_value() && norm(b->position - s.pose.position) < 1e-9);
+    }
+
+    // Old or repeated samples are refused.
+    {
+        HandReconstructor r;
+        CHECK(r.on_sample(sample_at(10 * frame)));
+        CHECK(!r.on_sample(sample_at(10 * frame)));
+        CHECK(!r.on_sample(sample_at(9 * frame)));
+    }
+
+    // When samples stop coming, prediction stops at 100 ms past the last one: the hand freezes instead of flying off.
+    {
+        HandReconstructor r;
+        r.set_prediction_strength(1.0);
+        int64_t t = 0;
+        for (int i = 0; i < 60; ++i, t = i * frame) {
+            CHECK(r.on_sample(sample_at(t)));
+            r.query(t + 45'000'000);
+        }
+        const int64_t last = 59 * frame;
+        const auto at120 = r.query(last + 120'000'000);
+        const auto at150 = r.query(last + 150'000'000);
+        CHECK(at120.has_value() && at150.has_value());
+        CHECK(norm(at150->position - at120->position) < 1e-4);
+        CHECK(at150->position.x < speed * (last * 1e-9 + 0.1) + 1e-6);
+    }
+
+    // A finger joint already at its limit (tau 0) isn't predicted past it; one with room (no limit) is.
+    {
+        HandReconstructor r;
+        r.set_prediction_strength(1.0);
+        Sample s;
+        s.joint_rates[7] = {3, 0, 0};
+        s.joint_rates[8] = {3, 0, 0};
+        s.tau_ms[7] = 0;
+        std::optional<Body> b;
+        for (int i = 0; i < 90; ++i) {
+            s.t_ns = i * frame;
+            CHECK(r.on_sample(s));
+            b = r.query(s.t_ns + 45'000'000);
+        }
+        CHECK(b.has_value());
+        CHECK(norm(rotvec(b->locals[7])) < 1e-6);
+        CHECK(norm(rotvec(b->locals[8])) > 0.02);
+    }
+}
+
+// The tracker-side motion filter (smooths UmeTrack's measured pose and estimates its velocities).
+static void test_hand_motion_filter() {
+    using namespace hand_motion;
+    using upsampler::Preset;
+    using upsampler::Vec3d;
+    const int64_t frame = 11'111'111;
+    auto moving = [&](int i, double speed, double spin, double bend) {
+        MotionPose p;
+        p.pos = {speed * i * frame * 1e-9, 0, 0};
+        p.rot = upsampler::exp_rotation({0, spin * i * frame * 1e-9, 0});
+        p.angles.fill(bend * i * frame * 1e-9);
+        return p;
+    };
+
+    // A still hand: passed through unchanged, no velocity.
+    {
+        HandMotionFilter f;
+        std::optional<MotionSample> s;
+        for (int i = 0; i < 60; ++i) s = f.add(i * frame, moving(10, 0, 0, 0), Preset::Vr);
+        CHECK(s.has_value() && s->tracked && !s->restart);
+        CHECK(upsampler::norm(s->pose.pos - moving(10, 0, 0, 0).pos) < 1e-9);
+        CHECK(upsampler::norm(s->velocity) < 1e-9 && upsampler::norm(s->angular_velocity) < 1e-9);
+    }
+
+    // Steady motion: the velocities settle on the true ones and the smoothed pose stays close behind.
+    {
+        HandMotionFilter f;
+        std::optional<MotionSample> s;
+        for (int i = 0; i < 90; ++i) s = f.add(i * frame, moving(i, 0.5, 2.0, 1.0), Preset::Vr);
+        CHECK_NEAR(s->velocity.x, 0.5, 0.01);
+        CHECK_NEAR(s->angular_velocity.y, 2.0, 0.04);
+        CHECK_NEAR(s->angle_rates[3], 1.0, 0.02);
+        CHECK(std::fabs(s->pose.pos.x - moving(89, 0.5, 0, 0).pos.x) < 0.005);
+    }
+
+    // Speeds past the preset's caps are sent at the cap (3.5 m/s, 8 rad/s, 8 rad/s per joint for VR).
+    {
+        HandMotionFilter f;
+        std::optional<MotionSample> s;
+        for (int i = 0; i < 60; ++i) s = f.add(i * frame, moving(i, 6.0, 12.0, 20.0), Preset::Vr);
+        CHECK_NEAR(upsampler::norm(s->velocity), 3.5, 1e-3);
+        CHECK_NEAR(upsampler::norm(s->angular_velocity), 8.0, 1e-3);
+        CHECK_NEAR(s->angle_rates[3], 8.0, 1e-9);
+    }
+
+    // Jitter on a still hand is calmed: deterministic +-1 mm noise comes out with well under half its spread.
+    {
+        HandMotionFilter f;
+        uint32_t seed = 12345;
+        auto noise = [&] { seed = seed * 1664525u + 1013904223u; return ((seed >> 8) / double(1 << 24) - 0.5) * 0.002; };
+        double in_sq = 0, out_sq = 0;
+        int n = 0;
+        for (int i = 0; i < 300; ++i) {
+            MotionPose p;
+            p.pos = {noise(), noise(), noise()};
+            auto s = f.add(i * frame, p, Preset::Vr);
+            if (i < 60) continue;
+            in_sq += upsampler::dot(p.pos, p.pos);
+            out_sq += upsampler::dot(s->pose.pos, s->pose.pos);
+            ++n;
+        }
+        CHECK(std::sqrt(out_sq / n) < 0.5 * std::sqrt(in_sq / n));
+    }
+
+    // A repeated timestamp gives nothing; a gap over 80 ms or a preset change starts over (restart, no velocity).
+    {
+        HandMotionFilter f;
+        for (int i = 0; i < 30; ++i) f.add(i * frame, moving(i, 0.5, 0, 0), Preset::Vr);
+        CHECK(!f.add(29 * frame, moving(29, 0.5, 0, 0), Preset::Vr).has_value());
+        CHECK(!f.has_gap(30 * frame) && f.has_gap(29 * frame + 81'000'000));
+        auto s = f.add(29 * frame + 100'000'000, moving(40, 0.5, 0, 0), Preset::Vr);
+        CHECK(s.has_value() && s->restart && upsampler::norm(s->velocity) == 0);
+        for (int i = 41; i < 60; ++i) f.add(29 * frame + 100'000'000 + (i - 40) * frame, moving(i, 0.5, 0, 0), Preset::Vr);
+        s = f.add(29 * frame + 100'000'000 + 20 * frame, moving(60, 0.5, 0, 0), Preset::Fmm);
+        CHECK(s.has_value() && s->restart && upsampler::norm(s->velocity) == 0);
+    }
+}
+
+// The PC's UmeFrame version check for the settings page (from the version in the PC driver's hello).
+static void test_pc_mismatch() {
+    CHECK(pc_mismatch(0, 5).empty());                // no PC heard: nothing to say
+    CHECK(pc_mismatch(5, 5).empty());                // same version
+    CHECK(pc_mismatch(1, 5) == "pc_older");          // drivers before v5 packets send 1
+    CHECK(pc_mismatch(6, 5) == "pc_newer");
+    CHECK(pc_mismatch_note("pc_older").find("older") != std::string::npos);
+    CHECK(pc_mismatch_note("pc_newer").find("newer") != std::string::npos);
+    CHECK(pc_mismatch_note("").empty());
+}
+
+static void test_display_velocity() {
+    using upsampler::Quatd;
+    using upsampler::Vec3d;
+    const int64_t frame = 11'111'111;  // 90 Hz
+    // Steady motion: converges to the true velocity.
+    {
+        DisplayVelocity d;
+        DisplayVelocity::Result r;
+        for (int i = 0; i < 60; ++i) r = d.update({1.0 * i * frame * 1e-9, 0, 0}, {}, i * frame);
+        CHECK_NEAR(r.v.x, 1.0, 1e-6);
+        CHECK_NEAR(upsampler::norm(r.w), 0.0, 1e-9);
+    }
+    // Steady rotation about y at 2 rad/s.
+    {
+        DisplayVelocity d;
+        DisplayVelocity::Result r;
+        for (int i = 0; i < 60; ++i) r = d.update({}, upsampler::exp_rotation({0, 2.0 * i * frame * 1e-9, 0}), i * frame);
+        CHECK_NEAR(r.w.y, 2.0, 1e-3);  // rotvec's small-angle shortcut (Meta's) is ~2e-5 off
+    }
+    // A one-frame 5 mm glitch at rest is damped to about a fifth (0.8 / 0.2 per frame at 90 Hz).
+    {
+        DisplayVelocity d;
+        for (int i = 0; i < 30; ++i) d.update({}, {}, i * frame);
+        const auto r = d.update({0.005, 0, 0}, {}, 30 * frame);
+        const double raw = 0.005 / (frame * 1e-9);
+        CHECK(r.v.x > 0.15 * raw && r.v.x < 0.25 * raw);
+    }
+    // A reversal: the sent velocity turns over smoothly instead of flipping in one frame.
+    {
+        DisplayVelocity d;
+        DisplayVelocity::Result r;
+        double x = 0;
+        int i = 0;
+        for (; i < 30; ++i, x += 1.0 * frame * 1e-9) r = d.update({x, 0, 0}, {}, i * frame);
+        CHECK_NEAR(r.v.x, 1.0, 1e-3);
+        x -= 2.0 * frame * 1e-9;
+        r = d.update({x, 0, 0}, {}, i++ * frame);  // first frame moving back at 1 m/s
+        CHECK(r.v.x > 0.5);                         // still mostly forward: no overshoot spike backward
+        for (int k = 0; k < 30; ++k, ++i) {
+            x -= 1.0 * frame * 1e-9;
+            r = d.update({x, 0, 0}, {}, i * frame);
+        }
+        CHECK_NEAR(r.v.x, -1.0, 1e-2);
+    }
+    // Speed caps, gaps and resets.
+    {
+        DisplayVelocity d;
+        d.update({}, {}, 0);
+        auto r = d.update({1.0, 0, 0}, {}, frame);  // 90 m/s: capped
+        CHECK_NEAR(r.v.x, DisplayVelocity::kMaxSpeed, 1e-9);
+        r = d.update({2.0, 0, 0}, {}, frame + 200'000'000);  // 200 ms gap: starts over
+        CHECK_NEAR(r.v.x, 0.0, 1e-12);
+        d.reset();
+        r = d.update({5.0, 0, 0}, {}, frame + 210'000'000);  // after reset: no velocity from the jump
+        CHECK_NEAR(r.v.x, 0.0, 1e-12);
+    }
+}
+
 int main() {
     test_local_ipv4();
     test_conf_file();
     test_pick_pc();
     test_two_hand_pinch();
     test_config();
-    test_backend_choice();
+    test_tracking_model();
     test_pinch();
     test_meta_pinch();
     test_aim();
     test_dashboard();
     test_one_euro();
+    test_hand_reconstructor();
+    test_hand_motion_filter();
+    test_pc_mismatch();
+    test_display_velocity();
     test_synthetic_hand();
     test_skeleton();
     test_packet();
@@ -2049,6 +2385,7 @@ int main() {
     test_skeleton_anchor();
     test_thumb_knuckle_and_twist_fit();
     test_processor_pose_only_keeps_pinch();
+    test_sender_clock();
     test_processor_hybrid_pinch();
     test_processor_hybrid_without_model();
     test_frame_sets();
@@ -2064,9 +2401,8 @@ int main() {
     test_head_history();
     test_clock_map();
     test_one_euro_quat();
-    test_powered_one_euro();
+    test_velocity_one_euro();
     test_controller_handover();
-    test_angular_velocity();
     test_hand_skin();
     test_hand_model_glb();
     test_hand_rig();

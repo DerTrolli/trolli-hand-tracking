@@ -244,3 +244,14 @@ debug_skeleton = 0
 # --- Steam Link -----------------------------------------------------------------------------------------------------
 # Steam Link makes one PC device per hand from whatever holds that hand's role when the stream starts, and can't
 # forward our hands. So a controller reaches the PC only if it's on and in hand when you start streaming.
+
+# --- Gaze select (off by default; the Trolli Tools mode menu switches it on for a test) --------------------------------
+# Which hand's pinch aims with the eyes: off / right / left / both.
+gaze_aim = off
+# The beam starts this far (m) in front of the eyes, so it can't hit the headset itself.
+gaze_aim_start_m = 0.5
+# Hide the laser beam over this fraction of its length while gaze aims.
+gaze_hide_beam_frac = 0.9
+# Drag a pinch: how far the hand moves the target per hand movement, and the dead zone (degrees) before it starts.
+gaze_drag_gain = 1.0
+gaze_drag_deadzone_deg = 2.0

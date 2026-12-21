@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "backends/backend.h"
+#include "backends/finder/trolli_finder.h"
 #include "backends/hand_visibility.h"
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/umetrack/hand_motion_filter.h"
@@ -359,6 +360,7 @@ public:
             return false;
         finder_ = make_mediapipe_backend();
         Config fcfg = cfg;
+        finder::touch_settings(cfg);  // read by the hand search from fcfg (patch 0007)
         // Pure Meta (the default when its models are installed): with Meta's tracking model (it scores whether a
         // hand is there), Meta's detector hands its finds straight over, without MediaPipe's landmark check.
         // mediapipe_hand_finder = palm turns it off; without det_v81 the palm detector is used as before.

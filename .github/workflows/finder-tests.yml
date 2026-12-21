@@ -1,0 +1,48 @@
+# Checks the Trolli hand finder (tools/finder, src/backends/finder): picture squeeze and decode against OpenCV/Python
+# numbers, the tiny model against ONNX Runtime, the live position check tool (fht_findcheck), and that the tracker
+# builds with the finder hooked into the MediaPipe search. Test data is made up by tools/finder/gen_testdata.py.
+name: Finder tests
+on:
+  push:
+    paths: ['src/backends/**', 'tools/finder/**', 'tools/fht_findcheck.cpp', 'tools/fht_finder_bench.cpp', 'tests/test_finder*.cpp',
+            'CMakeLists.txt', '.github/workflows/finder-tests.yml']
+  pull_request:
+    paths: ['src/backends/**', 'tools/finder/**', 'tools/fht_findcheck.cpp', 'tools/fht_finder_bench.cpp', 'tests/test_finder*.cpp',
+            'CMakeLists.txt', '.github/workflows/finder-tests.yml']
+  workflow_dispatch:
+env:
+  ORT_VERSION: 1.23.1
+jobs:
+  finder:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ patchelf file git libfreetype-dev libegl-dev
+      - name: Finder test data (made-up pictures and a tiny made-up model)
+        run: |
+          python3 -m pip install --quiet numpy opencv-python-headless onnx onnxruntime
+          python3 tools/finder/gen_testdata.py
+      - name: ONNX Runtime (x64)
+        run: |
+          t=onnxruntime-linux-x64-$ORT_VERSION
+          curl -fsSL -o ort.tgz https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/$t.tgz
+          tar -xzf ort.tgz && mkdir -p ort && cp -r $t/include $t/lib $t/LICENSE ort/
+      - uses: actions/cache@v4
+        with: { path: ncnn, key: "ncnn-x64-${{ hashFiles('installer/build_ncnn.sh') }}" }
+      - name: ncnn
+        run: bash installer/build_ncnn.sh $PWD/ncnn
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFHT_ONNXRUNTIME_DIR=$PWD/ort -DFHT_NCNN_DIR=$PWD/ncnn \
+            -DFHT_BUILD_STEAMVR_DRIVER=OFF -DFHT_BUILD_SETTINGS=OFF | tee cmake.log
+          cmake --build build -j$(nproc) --target fht-trackerd fht_tests fht_finder_tests fht_finder_model_tests fht_finder_bench fht_findcheck
+      - name: Tests
+        run: |
+          ./build/fht_tests
+          ./build/fht_finder_tests
+          ./build/fht_finder_model_tests
+          ./build/fht_finder_bench --model tests/data/finder/tiny_finder.onnx --runs 20 --threads 1 --nice 0 --dump fb.bin
+          python3 tools/finder/check_model.py tests/data/finder/tiny_finder.onnx --dump fb.bin
+          python3 tools/finder/test_findcheck.py build/fht_findcheck tests/data/finder/tiny_finder.onnx --threshold 0.2
+          python3 -m unittest tools/finder/test_finder_tools.py

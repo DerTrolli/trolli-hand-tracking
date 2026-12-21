@@ -26,7 +26,8 @@ echo "$VERSION" > "$B/VERSION"
 # Programs and libraries frame_install.sh copies from the build folder
 cp -r "$BUILD/fht" "$B/build/"
 for f in fht-trackerd fht_fakehand fht_calib_show fht_camtap_dump libfht_camtap.so fht_camtest libopenvr_api.so fht_handview fht_settings \
-         fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
+         fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting \
+         fht_findcheck fht_finder_bench; do
     [ -f "$BUILD/$f" ] && cp "$BUILD/$f" "$B/build/"
 done
 [ -f "$BUILD/fht_hmx_bench" ] && cp "$BUILD/fht_hmx_bench" "$B/build/"   # NPU benchmark (cdsp_hmx)

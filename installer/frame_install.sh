@@ -371,7 +371,7 @@ install|install-prebuilt)
     mkdir -p "$ROOT/driver" "$ROOT/bin"
     rm -rf "$DRIVER"; cp -r "$BUILD/fht" "$DRIVER"
     cp "$BUILD/fht_fakehand" "$BUILD/fht_calib_show" "$ROOT/bin/"
-    for t in fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
+    for t in fht_mediapipe_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting fht_findcheck fht_finder_bench; do
         [ -f "$BUILD/$t" ] && cp "$BUILD/$t" "$ROOT/bin/"
     done
     [ -f "$BUILD/fht_hmx_bench" ] && cp "$BUILD/fht_hmx_bench" "$ROOT/bin/"

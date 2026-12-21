@@ -1,0 +1,14 @@
+/home/user/w/fork/build2/CMakeFiles/fht_core.dir
+/home/user/w/fork/build2/CMakeFiles/fht_daemon_core.dir
+/home/user/w/fork/build2/CMakeFiles/fht_calib_show.dir
+/home/user/w/fork/build2/CMakeFiles/fht_fakehand.dir
+/home/user/w/fork/build2/CMakeFiles/driver_fht.dir
+/home/user/w/fork/build2/CMakeFiles/fht_driver_resources.dir
+/home/user/w/fork/build2/CMakeFiles/fht_camtest.dir
+/home/user/w/fork/build2/CMakeFiles/fht_vrsetting.dir
+/home/user/w/fork/build2/CMakeFiles/fht_handview.dir
+/home/user/w/fork/build2/CMakeFiles/fht_camtap.dir
+/home/user/w/fork/build2/CMakeFiles/fht_camtap_dump.dir
+/home/user/w/fork/build2/CMakeFiles/fht-trackerd.dir
+/home/user/w/fork/build2/CMakeFiles/edit_cache.dir
+/home/user/w/fork/build2/CMakeFiles/rebuild_cache.dir

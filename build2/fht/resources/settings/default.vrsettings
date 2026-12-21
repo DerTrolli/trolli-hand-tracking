@@ -1,0 +1,6 @@
+{
+  "driver_fht": {
+    "enable": true,
+    "frame_settings": false
+  }
+}

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -39,6 +40,8 @@
 #include "common/udp.h"
 #include "fht/debug_view.h"
 #include "gaze_ray.h"  // gazepinch: gaze_aim
+#include "touch_logic.h"  // hand touch: the state machine
+#include "touch_shm.h"    // hand touch: shared memory with touchd
 #include "trolli_mode.h"  // Trolli Tools: hand / gaze / touch
 #include "gaze_hit.h"     // distance to the gazed panel (gazehit), to hide the beam
 #include "output/controller_handover.h"
@@ -255,6 +258,43 @@ struct MotionStats {
     double age_ms = 0, lead_ms = 0;
 };
 // ------------------------------------------------------------------ Hand device
+
+// Hand touch: the files shared with touchd. One process-wide copy of Tips (both hands write their own slot, the whole
+// struct goes out under the lock) and one Planes reader. Both hands' update() run one after the other on SteamVR's
+// RunFrame thread (the receive thread only fills the inbox), so the lock is uncontended; it is kept so that a
+// future second caller can't tear the shared Tips copy. PlanesShm::read does one stat() per call (0.4 us here,
+// twice per frame): cheap enough, not throttled.
+struct TouchShared {
+    std::mutex m;
+    touch::TipsShm tips{touch::kTipsPath};
+    touch::PlanesShm planes{touch::kPlanesPath};
+    touch::Tips copy{};
+    bool writer_open = false;
+    double last_open_try = -1e9;
+
+    void publish(int side, const touch::TipHand& h) {
+        std::lock_guard<std::mutex> l(m);
+        const double now = touch::now_s();
+        if (!writer_open && now - last_open_try > 1.0) {
+            last_open_try = now;
+            writer_open = tips.open_writer();
+        }
+        copy.magic = touch::kTipsMagic;
+        copy.hand[side] = h;
+        if (writer_open) tips.write(copy);
+    }
+    bool plane(int side, touch::PlaneHand& out) {
+        std::lock_guard<std::mutex> l(m);
+        touch::Planes p;
+        if (!planes.read(p)) return false;
+        out = p.hand[side];
+        return true;
+    }
+};
+TouchShared& touch_shared() {
+    static TouchShared s;
+    return s;
+}
 
 class HandDevice : public vr::ITrackedDeviceServerDriver {
 public:
@@ -593,6 +633,12 @@ public:
                     gaze_active_ = ok;
                 }
             }
+            // Hand touch runs only in Trolli Tools' touch mode (or, without the menu, when driver.txt allows it).
+            // Leaving touch mode lets go of everything at once: no laser, click or stick is left held.
+            const bool touch_allowed = touch_on_ && (tmode == trolli::Mode::Unknown || trolli::touch_on(tmode));  // Touch or GazeTouch
+            if (touch_allowed) update_touch(hs, aim, (w->buttons & wire::kIndexPinch) != 0);  // the real index pinch: wire Hand::buttons bit 0
+            else if (touch_was_allowed_) touch_release();
+            touch_was_allowed_ = touch_allowed;
             // The device pose: where an Index controller held in this hand would be (games built for Index place their
             // hand from it; skeleton-driven games don't mind, since the skeleton is given relative to it). The
             // dashboard's laser is Meta's pointer ray (aim) on /pose/tip while the dashboard is open or no game runs
@@ -613,7 +659,20 @@ public:
             // to be the device pose there, whose forward axis (an Index controller's raw pose) points down the handle:
             // lasers came out at ~90 degrees to the hand in games without hand support (users, 2026-12-08). Now Meta's
             // pointer ray there as well (game_laser = pointer), unless device_pose = index or game_laser = hand.
-            const bool tip_aim = laser_on_tip && (!index_pose || (game_laser_aim_ && device_mode_ == DeviceMode::Auto));
+            const bool tip_aim = laser_on_tip && (!index_pose || (game_laser_aim_ && device_mode_ == DeviceMode::Auto) ||
+                                                  touch_out_.engaged);  // touch: the laser must be on the tip pose
+            // Touch mode hides the hand laser (user, 2026-12-14: "laser and touch can't be on at the same time"; a
+            // setting, touch_hide_laser = 0, brings it back). While touch is allowed and neither a touch nor gaze aim
+            // drives the laser, the dashboard laser is parked 100 m below the hand, pointing down: no beam in view,
+            // nothing hit. Only where the laser is the dashboard's (not index_pose): games keep their aim pose.
+            const bool gaze_driving = gaze_aim_ && (gaze_active_ || gaze_locked_ || gaze_hold_);
+            const bool park = touch_allowed && touch_hide_laser_ && laser_on_tip && !index_pose && !touch_out_.engaged &&
+                              !gaze_driving;
+            if (park != laser_parked_) {
+                log("%s laser %s", serial(), park ? "hidden (touch mode)" : "shown");
+                laser_parked_ = park;
+            }
+            if (park) aim = Pose{{aim.position.x, aim.position.y - 100.0f, aim.position.z}, look_rotation({0, -1, 0}, {0, 0, 1})};
             if (tip_ok_) {
                 const vr::HmdMatrix34_t tip = relative_matrix(dev, tip_aim ? aim : dev);
                 update_pose_component(vr::VRDriverInput(), tip_, &tip, 0);
@@ -676,7 +735,8 @@ public:
                 stats_.age_ms += (timing.sender_now_ns - sample_ns_) * 1e-6;
                 stats_.lead_ms += (timing.target_ns() - sample_ns_) * 1e-6;
             }
-            if (gaze_aim_ && (gaze_active_ || gaze_locked_ || gaze_hold_)) {
+            // Touch (touch_out_.engaged) holds the laser fixed on the panel in the room: the same reason applies.
+            if ((gaze_aim_ && (gaze_active_ || gaze_locked_ || gaze_hold_)) || touch_out_.engaged || laser_parked_) {  // parked: a turn would swing the 100 m lever
                 // The laser is attached to the hand device, so SteamVR's prediction from the hand's velocity swung
                 // the gaze laser around with the hand (user, 2026-12-14: "if I wave my hand around, the laser
                 // pointer moves"). In gaze aim the hand is held where it was sent.
@@ -687,6 +747,14 @@ public:
             p.result = vr::TrackingResult_Running_OK;
 
             for (int i = 0; i < 4; ++i) {
+                // touch: the panel press replaces the index pinch (wire buttons bit 0 / pinch[0]) while touch is engaged: a tap,
+                // scroll or hold click, or a Grab (the real pinch near a panel, turned into the click by Toucher). Hover with no
+                // grab swallows it (click up); when touch is not engaged the real pinch passes through unchanged below.
+                if (i == 0 && touch_out_.engaged) {
+                    send_scalar(pinch_value_[0], touch_out_.click ? 1.0f : 0.0f);
+                    send_bool(pinch_click_[0], touch_out_.click);
+                    continue;
+                }
                 send_scalar(pinch_value_[i], w->pinch[i]);
                 send_bool(pinch_click_[i], (w->buttons & (1 << i)) != 0);
             }
@@ -738,6 +806,18 @@ public:
             if (debug_view_) send_debug(true, hs, bones, dev);
             if (eligible && hold_ns_) short_hold_.remember(stamp);
         } else {
+            if (touch_on_) {
+                touch_out_ = {};
+                touch::Input lost;  // tracked = false: the state machine releases everything, no click
+                lost.t = touch::now_s();
+                touch_toucher_.update(lost);
+                touch::TipHand th{};
+                th.t = touch::now_s();
+                th.flags = touch::kTipEnabled;
+                th.state = static_cast<uint32_t>(touch::State::Idle);
+                th.depth = std::numeric_limits<float>::quiet_NaN();
+                touch_shared().publish(side_ == Side::Left ? 0 : 1, th);
+            }
             if (hold) {
                 // SteamVR keeps the last skeleton and tip components. Keep the device at the pose last shown, with no
                 // motion, so SteamVR doesn't carry it on while the head turns.
@@ -880,6 +960,22 @@ public:
         gaze_aim_ = on;
         if (!on) gaze_active_ = false;
     }
+    void set_touch_hide_laser(bool on) { touch_hide_laser_ = on; }
+    void set_touch_observe(bool on) {
+        if (on != touch_observe_) log("%s touch_observe %s", serial(), on ? "on (nothing is driven)" : "off");
+        touch_observe_ = on;
+    }
+    // Hand touch (touch = off | left | right | both in driver.txt): the fingertip at a panel drives laser, click, scroll.
+    void set_touch(bool on, const touch::Params& tp) {
+        touch_toucher_.p = tp;
+        if (on == touch_on_) return;
+        log("%s touch %s", serial(), on ? "on" : "off");
+        touch_on_ = on;
+        touch_out_ = {};
+        touch_toucher_ = touch::Toucher{};
+        touch_toucher_.p = tp;
+        if (!on) touch_shared().publish(side_ == Side::Left ? 0 : 1, touch::TipHand{});
+    }
     void set_grip(Vec3 offset_mm, Vec3 turn_deg) {
         grip_offset_mm_ = offset_mm;
         grip_turn_deg_ = turn_deg;
@@ -896,6 +992,101 @@ public:
     }
 
 private:
+    // Hand touch off for now (mode change): forget the gesture, tell touchd this hand isn't touching.
+    void touch_release() {
+        const touch::Params tp = touch_toucher_.p;
+        touch_out_ = {};
+        touch_toucher_ = touch::Toucher{};
+        touch_toucher_.p = tp;
+        touch_last_state_ = touch::State::Idle;
+        touch_shared().publish(side_ == Side::Left ? 0 : 1, touch::TipHand{});
+    }
+    // Hand touch, once per pose update (room space, after interpolation; `aim` is replaced while engaged).
+    void update_touch(const HandState& hs, Pose& aim, bool real_pinch) {
+        auto jp = [&](Joint j) {
+            const Vec3 v = hs.joints[static_cast<int>(j)].pose.position;
+            return touch::Vec3{v.x, v.y, v.z};
+        };
+        const touch::Vec3 raw_tip = jp(Joint::IndexTip), distal = jp(Joint::IndexDistal);
+        // The touch point: the tracked tip sits in front of the real fingertip (the dot floated 0.5-1 cm ahead of it) and
+        // above the finger pad (beta 5: the circle appeared too high). touch::pad_point moves it back along the finger by
+        // touch_tip_back_m, then toward the pad by touch_tip_pad_m. Used as the input tip and published to touchd.
+        const touch::Vec3 tip = touch::pad_point(raw_tip, distal, jp(Joint::IndexProximal), jp(Joint::Palm),
+                                                 touch_toucher_.p.tip_back_m, touch_toucher_.p.tip_pad_m);
+        const int side = side_ == Side::Left ? 0 : 1;
+        const double now = touch::now_s();
+        touch::PlaneHand ph{};
+        const bool have_plane = touch_shared().plane(side, ph) && (ph.flags & touch::kPlaneValid);
+        touch::Input in;
+        in.t = now;
+        in.tracked = true;
+        in.extended = touch::index_extended(raw_tip, distal, jp(Joint::IndexIntermediate), jp(Joint::IndexProximal),
+                                            jp(Joint::Wrist), touch_toucher_.p.extended_min_ratio);
+        in.tip = tip;
+        // The grab (beta 5): the real index pinch (wire buttons bit 0, kIndexPinch) and its point, the midpoint of the index
+        // and thumb tips. The state machine decides if it is a Grab (near a panel); otherwise the pinch passes through.
+        in.pinch = real_pinch;
+        {
+            const touch::Vec3 it = jp(Joint::IndexTip), tt = jp(Joint::ThumbTip);
+            in.pinch_point = (it + tt) * 0.5f;
+        }
+        in.plane_valid = have_plane;
+        if (have_plane) {
+            in.plane_point = {ph.point[0], ph.point[1], ph.point[2]};
+            in.plane_normal = {ph.normal[0], ph.normal[1], ph.normal[2]};
+            in.plane_up = {ph.up[0], ph.up[1], ph.up[2]};
+            in.plane_t = ph.t;
+            in.panel_id = ph.overlay;
+            in.pinch_only = (ph.flags & touch::kPlanePinchOnly) != 0;
+            in.tap_only = (ph.flags & (touch::kPlaneMargin | touch::kPlaneTapOnly)) != 0;
+        }
+        touch_out_ = touch_toucher_.update(in);
+        if (touch_observe_) {  // touch_observe = 1: run and publish the state machine, but drive nothing
+            touch_out_.engaged = false;
+            touch_out_.click = false;
+            touch_out_.stick_active = false;
+        }
+        const touch::Output& o = touch_out_;
+        if (o.engaged) {
+            const touch::Vec3 d = o.laser_dir;
+            aim = Pose{{o.laser_origin.x, o.laser_origin.y, o.laser_origin.z}, look_rotation({d.x, d.y, d.z}, {0, 1, 0})};
+        }
+        touch::TipHand th{};
+        th.t = now;
+        th.flags = touch::kTipEnabled | touch::kTipTracked | (in.extended ? touch::kTipExtended : 0u) |
+                   (real_pinch ? touch::kTipPinch : 0u);
+        th.state = static_cast<uint32_t>(o.state);
+        th.tip[0] = tip.x; th.tip[1] = tip.y; th.tip[2] = tip.z;
+        const touch::Vec3 dir = touch::normalized(raw_tip - distal);
+        th.dir[0] = dir.x; th.dir[1] = dir.y; th.dir[2] = dir.z;
+        th.depth = o.depth;
+        touch_shared().publish(side, th);
+        // Sparse log: presses (contact / scroll / hold / fling) and the end of each; hovering isn't logged.
+        if (o.state != touch_last_state_) {
+            const bool press = o.state == touch::State::Contact || o.state == touch::State::Scroll ||
+                               o.state == touch::State::Hold || o.state == touch::State::Fling || o.state == touch::State::Grab;
+            const bool was_press = touch_last_state_ == touch::State::Contact || touch_last_state_ == touch::State::Scroll ||
+                                   touch_last_state_ == touch::State::Hold || touch_last_state_ == touch::State::Fling ||
+                                   touch_last_state_ == touch::State::Grab;
+            if (press || was_press) {
+                // At most 20 lines per 10 s per hand (typing with a finger would otherwise fill the log).
+                if (now - touch_log_win_ > 10.0) {
+                    if (touch_log_skipped_ > 0) log("%s touch: %d log lines skipped", serial(), touch_log_skipped_);
+                    touch_log_win_ = now;
+                    touch_log_n_ = touch_log_skipped_ = 0;
+                }
+                if (touch_log_n_ < 20) {
+                    ++touch_log_n_;
+                    log("%s touch: state %u -> %u (0 off, 1 idle, 2 hover, 3 contact, 4 scroll, 5 hold, 6 fling, 7 grab)", serial(),
+                        static_cast<unsigned>(touch_last_state_), static_cast<unsigned>(o.state));
+                } else {
+                    ++touch_log_skipped_;
+                }
+            }
+            touch_last_state_ = o.state;
+        }
+    }
+
     static Quat quat_from_matrix(const float m[3][4]) {
         float tr = m[0][0] + m[1][1] + m[2][2];
         Quat q;
@@ -948,6 +1139,13 @@ private:
     gazepinch::HitReader hit_reader_;
     float gaze_hide_frac_ = 0.9f;
     std::deque<std::pair<std::chrono::steady_clock::time_point, Quat>> gaze_hist_;
+    // Hand touch. touch_out_ is the state machine's last answer (engaged = the laser, click and stick are ours).
+    bool touch_on_ = false, touch_was_allowed_ = false, touch_observe_ = false, touch_hide_laser_ = true, laser_parked_ = false;
+    touch::Toucher touch_toucher_;
+    touch::Output touch_out_;
+    touch::State touch_last_state_ = touch::State::Idle;
+    double touch_log_win_ = -1e9;
+    int touch_log_n_ = 0, touch_log_skipped_ = 0;
     bool gaze_aim_ = false, gaze_active_ = false;  // gazepinch: gaze_aim for this hand, and a fresh ray in use
     gazepinch::RayReader gaze_reader_;
     bool game_laser_aim_ = true;  // game_laser: in a game /pose/tip = Meta's pointer ray (else the device pose)
@@ -1013,6 +1211,7 @@ private:
     void update_gestures(uint8_t g, bool room = false) {
         float x = (g & wire::kSwipeRight) ? 1.0f : (g & wire::kSwipeLeft) ? -1.0f : 0.0f;
         float y = (g & wire::kSwipeUp) ? 1.0f : (g & wire::kSwipeDown) ? -1.0f : 0.0f;
+        const bool touch_stick = touch_out_.stick_active;
         // Optional scroll acceleration (swipe_accel_s, off by default): the stick starts at swipe_accel_start and
         // reaches full over swipe_accel_s while a swipe is held (VrShell has accelerated scrolling).
         uint8_t dir = g & (wire::kSwipeUp | wire::kSwipeDown | wire::kSwipeLeft | wire::kSwipeRight);
@@ -1026,6 +1225,10 @@ private:
             y *= v;
         }
         send_bool(tap_click_, !room && (g & wire::kThumbTap) != 0);
+        if (touch_stick) {  // touch: the finger's drag in the panel replaces the gesture's swipe
+            x = touch_out_.stick_x;
+            y = touch_out_.stick_y;
+        }
         send_scalar(swipe_x_, room ? 0 : x);
         send_scalar(swipe_y_, room ? 0 : y);
         send_scalar(ui_x_, x);
@@ -1034,7 +1237,7 @@ private:
         // Pointing presses the thumbstick only with pointing_click = 1 (Steam Link's way). Off by default: a stick
         // press while pointing set off other apps' stick-click shortcuts (Framecorder's clip, users 2026-12-08).
         send_bool(swipe_click_, !room && point && point_click_);
-        send_bool(swipe_touch_, !room && point);
+        send_bool(swipe_touch_, !room && (point || touch_stick));  // touch: the finger's drag is a touched stick, pointing or not
         send_bool(ui_click_, point && point_click_);
         send_bool(ui_touch_, point);
         uint8_t fresh = g & ~last_gestures_ & ~(wire::kIndexPoint | wire::kRecenterHeld);
@@ -1664,6 +1867,26 @@ private:
                 hands_[s]->set_gaze_hide_beam(static_cast<float>(cfg_.get_double("gaze_hide_beam_frac", 0.9)));
                 hands_[s]->set_gaze_drag(static_cast<float>(cfg_.get_double("gaze_drag_gain", 1.0)),
                                          static_cast<float>(cfg_.get_double("gaze_drag_deadzone_deg", 2.0)));
+            }
+            {   // hand touch: touch = off | right | left | both; tuning keys are in metres / seconds
+                const std::string tm = cfg_.get_string("touch", "off");
+                touch::Params tp;
+                auto f = [&](const char* key, float def) { return static_cast<float>(cfg_.get_double(key, def)); };
+                tp.hover_m = f("touch_hover_m", tp.hover_m);
+                tp.press_m = f("touch_press_m", tp.press_m);
+                tp.release_m = f("touch_release_m", tp.release_m);
+                tp.slop_m = f("touch_slop_m", tp.slop_m);
+                tp.hold_s = f("touch_hold_s", tp.hold_s);
+                tp.scroll_gain = f("touch_scroll_gain", tp.scroll_gain);
+                tp.scroll_natural = cfg_.get_int("touch_scroll_natural", 1) != 0;
+                tp.tip_back_m = f("touch_tip_back_m", tp.tip_back_m);
+                tp.tip_pad_m = f("touch_tip_pad_m", tp.tip_pad_m);
+                // touch_scroll_mode = drag (default: the click goes down and the laser follows the finger 1:1) | stick
+                tp.scroll_mode = cfg_.get_string("touch_scroll_mode", "drag") == "stick" ? touch::ScrollMode::Stick
+                                                                                         : touch::ScrollMode::Drag;
+                hands_[s]->set_touch(tm == "both" || tm == (s ? "right" : "left"), tp);
+                hands_[s]->set_touch_observe(cfg_.get_int("touch_observe", 0) != 0);
+                hands_[s]->set_touch_hide_laser(cfg_.get_int("touch_hide_laser", 1) != 0);
             }
             hands_[s]->set_point_click(cfg_.get_int("pointing_click", 0) != 0);
             auto v3 = [&](const char* key) {

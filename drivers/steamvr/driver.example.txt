@@ -255,3 +255,24 @@ gaze_hide_beam_frac = 0.9
 # Drag a pinch: how far the hand moves the target per hand movement, and the dead zone (degrees) before it starts.
 gaze_drag_gain = 1.0
 gaze_drag_deadzone_deg = 2.0
+
+# --- Touch: tap, scroll and drag SteamVR panels with a finger (off by default) ----------------------------------------
+touch = off
+# 1 = hide the laser while the finger touches; 0 = keep it.
+touch_hide_laser = 1
+# 1 = log what the touch logic sees without acting (for tuning).
+touch_observe = 0
+# Distances in metres from the panel: hover zone, press zone depth, zone exit (press + 2 cm).
+touch_hover_m = 0.15
+touch_press_m = 0.065
+touch_release_m = 0.085
+# In-plane travel that turns a press into a scroll, and the time a still finger holds before a drag starts.
+touch_slop_m = 0.03
+touch_hold_s = 0.6
+# drag or stick; natural = 1 moves the content with the finger. Gain = stick per m/s of finger speed.
+touch_scroll_mode = drag
+touch_scroll_natural = 1
+touch_scroll_gain = 6.0
+# The tracked tip sits this far in front of the real fingertip; the touch point moves this far toward the pad.
+touch_tip_back_m = 0.008
+touch_tip_pad_m = 0.007

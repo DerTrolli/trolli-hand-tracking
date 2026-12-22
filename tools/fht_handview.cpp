@@ -1416,6 +1416,9 @@ int main(int argc, char** argv) {
     Pose drawn_dev[2][2];    // per overlay: each hand's device pose (this frame's prediction) when its picture was drawn
     Quad drawn_quad[2]{};    // where each overlay's picture's quad was
     debugview::HandPacket drawn[2][2];  // per overlay, the hands in its last picture
+    // Per overlay: the device its picture is attached to (a single hand's picture only), else invalid (placed absolute).
+    vr::TrackedDeviceIndex_t attached[2] = {vr::k_unTrackedDeviceIndexInvalid, vr::k_unTrackedDeviceIndexInvalid};
+    bool carried_dev[2] = {false, false};  // this frame: the hand's packet was carried by its device's pose
     std::vector<vr::TrackedDevicePose_t> poses(vr::k_unMaxTrackedDeviceCount);
     Vec3 drawn_eyes[2][2] = {};
     int drawn_mask[2] = {0, 0};  // which hands (bit 0 left, bit 1 right) each overlay's last picture holds
@@ -1576,11 +1579,13 @@ int main(int argc, char** argv) {
             }
             Pose pkt_dev;
             bool carried = false;
+            carried_dev[s] = false;
             const vr::TrackedDeviceIndex_t di = dev_index[s];
             if (di != vr::k_unTrackedDeviceIndexInvalid && poses[di].bPoseIsValid && packet_device(last[s], pkt_dev)) {
                 now_dev[s] = from_hmd(poses[di].mDeviceToAbsoluteTracking);
                 const Pose m = now_dev[s] * inverse(pkt_dev);
                 carried = length(m.position) < 0.25f;  // further apart: not the same pose; draw the packet
+                carried_dev[s] = carried;
                 if (carried) cur[s] = moved(last[s], m);
             }
             if (!carried) {
@@ -1667,14 +1672,18 @@ int main(int argc, char** argv) {
                     const Pose back = inverse(since);
                     still = joint_move(cur[s], moved(drawn[o][s], since)) < 0.0007f &&
                             distance(transform(back, eyes[0]), drawn_eyes[o][0]) < 0.003f &&
-                            distance(transform(back, eyes[1]), drawn_eyes[o][1]) < 0.003f;
+                            distance(transform(back, eyes[1]), drawn_eyes[o][1]) < 0.003f &&
+                            // still carried by the same device (re-placed when that changes)
+                            (attached[o] == vr::k_unTrackedDeviceIndexInvalid ||
+                             (carried_dev[s] && attached[o] == dev_index[s]));
                 } else {
                     still = distance(eyes[0], drawn_eyes[o][0]) < 0.003f && distance(eyes[1], drawn_eyes[o][1]) < 0.003f;
                     for (int s = 0; s < 2 && still; ++s)
                         if (joint_move(cur[s], drawn[o][s]) >= 0.0007f) still = false;
                 }
                 if (still) {
-                    if (mask != 3) {
+                    // Attached to the hand's device, SteamVR already moves the picture with it every frame.
+                    if (mask != 3 && attached[o] == vr::k_unTrackedDeviceIndexInvalid) {
                         const Quad& d = drawn_quad[o];
                         Quad q{transform(since, d.c), rotate(since.orientation, d.x), rotate(since.orientation, d.y),
                                rotate(since.orientation, d.z), d.width};
@@ -1790,8 +1799,25 @@ int main(int argc, char** argv) {
             vt.m_nFormat = kColor;
             vt.m_nSampleCount = 1;
             vr::Texture_t tex{&vt, vr::TextureType_Vulkan, vr::ColorSpace_Gamma};
-            vr::HmdMatrix34_t m = to_hmd(q);
-            vr::VROverlay()->SetOverlayTransformAbsolute(ov[o], vr::TrackingUniverseRawAndUncalibrated, &m);
+            // A single hand's picture is placed relative to the hand's device where SteamVR tracks it: the compositor
+            // then carries the picture with the device's pose for each frame it shows, with no call from here until the
+            // next redraw (placing it ourselves on every display frame cost about a watt at 144 Hz, upstream d60e63a).
+            // Two hands in one picture, or a hand without a device pose: placed absolute.
+            {
+                const int s1 = mask == 2 ? 1 : 0;
+                if (mask != 3 && carried_dev[s1]) {
+                    const Pose to_dev = inverse(now_dev[s1]);
+                    Quad rel{transform(to_dev, q.c), rotate(to_dev.orientation, q.x), rotate(to_dev.orientation, q.y),
+                             rotate(to_dev.orientation, q.z), q.width};
+                    vr::HmdMatrix34_t m = to_hmd(rel);
+                    vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(ov[o], dev_index[s1], &m);
+                    attached[o] = dev_index[s1];
+                } else {
+                    vr::HmdMatrix34_t m = to_hmd(q);
+                    vr::VROverlay()->SetOverlayTransformAbsolute(ov[o], vr::TrackingUniverseRawAndUncalibrated, &m);
+                    attached[o] = vr::k_unTrackedDeviceIndexInvalid;
+                }
+            }
             vr::VROverlay()->SetOverlayTexture(ov[o], &tex);
             if (!shown[o]) {
                 set_alpha(o, alpha[o]);

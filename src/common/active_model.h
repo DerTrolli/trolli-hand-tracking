@@ -1,6 +1,6 @@
 // Which models the tracker is really running, for the settings page: /run/user/<uid>/fht-trackerd.model holds one
-// word, meta | umetrack | mediapipe (or another backend's name), written once the models have started (after any
-// fallback: Meta's that don't start -> UmeTrack -> MediaPipe alone) and removed while the tracker starts or stops.
+// word, meta | umetrack (or another backend's name), written once the models have started (after any
+// fallback: Meta's that don't start -> UmeTrack) and removed while the tracker starts or stops.
 // Header-only: the settings app (tools/settings) includes it too.
 #pragma once
 #include <unistd.h>
@@ -35,6 +35,48 @@ inline std::string read_active_model() {
     std::string w;
     f >> w;
     return w;
+}
+
+// A PC driver that reads another hand packet version than this tracker sends (a different UmeFrame there, so no
+// hands over Steam Link): /run/user/<uid>/fht-trackerd.pc holds pc_older or pc_newer; absent when they match or no
+// PC is heard from.
+inline std::string pc_mismatch_path() {
+    char p[96];
+    std::snprintf(p, sizeof(p), "/run/user/%u/fht-trackerd.pc", (unsigned)getuid());
+    return p;
+}
+
+// pc_version: what the PC's driver reads (0 = not heard); ours: what this tracker sends.
+inline std::string pc_mismatch(int pc_version, int ours) {
+    return pc_version == 0 || pc_version == ours ? "" : pc_version < ours ? "pc_older" : "pc_newer";
+}
+
+inline void write_pc_mismatch(const std::string& word) {
+    if (word.empty()) {
+        std::remove(pc_mismatch_path().c_str());
+        return;
+    }
+    std::string path = pc_mismatch_path(), tmp = path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        if (!f) return;
+        f << word << "\n";
+    }
+    std::rename(tmp.c_str(), path.c_str());
+}
+
+inline std::string read_pc_mismatch() {
+    std::ifstream f(pc_mismatch_path());
+    std::string w;
+    f >> w;
+    return w;
+}
+
+// The settings page's note for it ("" for none).
+inline std::string pc_mismatch_note(const std::string& word) {
+    return word == "pc_older"   ? "The PC has an older UmeFrame: update it there to use your hands over Steam Link."
+           : word == "pc_newer" ? "The PC has a newer UmeFrame: update this Frame to use your hands over Steam Link."
+                                : "";
 }
 
 }  // namespace fht

@@ -37,6 +37,7 @@
 #include "common/config.h"
 #include "common/frame_calibration.h"
 #include "common/pacing.h"
+#include "common/time_hist.h"
 #include "common/cpu_place.h"
 #include "common/cpu_watch.h"
 #include "common/udp.h"
@@ -367,6 +368,8 @@ int main(int argc, char** argv) {
     Config proc_cfg = cfg;
     std::atomic<bool> proc_cfg_changed{false};
     std::atomic<int64_t> backend_us_total{0}, backend_us_max{0};
+    TimeHist backend_hist;   // backend time spread for the 10 s log
+    HandShare hand_share;    // how often each hand was in the sent packets
     std::atomic<int64_t> latency_us_total{0}, latency_us_max{0}, arrive_us_total{0};
     std::atomic<bool> backend_ready{false};
     std::atomic<Clock::duration::rep> last_hand_measurement[2]{};
@@ -625,6 +628,7 @@ int main(int argc, char** argv) {
                 log("hand detector check: recorded %d frame sets; copy the folder to the PC", det_rec.sets_written());
             int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count();
             backend_us_total += us;
+            backend_hist.add(us);
             if (us > backend_us_max) backend_us_max = us;
             const Pose head{};  // joints are head-relative
             int64_t ts = in.frames.empty() ? 0 : in.frames[0].timestamp_ns;
@@ -803,6 +807,7 @@ int main(int argc, char** argv) {
                 }
                 last_capture_ns = ts;
                 last_send = sent;
+                hand_share.add(p.hands[0].tracked != 0, p.hands[1].tracked != 0);
                 for (int k = 0; k < 2; ++k) {
                     bool on = p.hands[k].tracked != 0;
                     if (on && !hand_was[k] && hand_lost[k] != Clock::time_point{} && hand_seen[k] != Clock::time_point{}) {
@@ -1335,6 +1340,14 @@ int main(int argc, char** argv) {
             {
                 std::string bw = battery.take();
                 if (!bw.empty()) log("battery: %s", bw.c_str());
+            }
+            {
+                double p50 = 0, p95 = 0;
+                uint64_t sets = 0;
+                std::string hs = hand_share.take();
+                if (backend_hist.take(p50, p95, sets) || !hs.empty())
+                    log("backend spread: p50 %.2f ms, p95 %.2f ms over %llu sets; hands in packets: %s", p50, p95,
+                        static_cast<unsigned long long>(sets), hs.empty() ? "no packets" : hs.c_str());
             }
             frames = scene = dark = 0;
             last_stats = now;

@@ -8,6 +8,7 @@
 #include <string>
 
 #include "common/udp.h"
+#include "common/time_hist.h"
 #include "common/active_model.h"
 #include "common/config.h"
 #include "common/cpu_place.h"
@@ -2351,7 +2352,28 @@ static void test_display_velocity() {
     }
 }
 
+static void test_time_hist() {
+    fht::TimeHist h;
+    double p50 = 0, p95 = 0;
+    uint64_t n = 0;
+    CHECK(!h.take(p50, p95, n) && n == 0);
+    for (int i = 1; i <= 100; ++i) h.add(i * 100);  // 0.1 .. 10.0 ms
+    CHECK(h.take(p50, p95, n) && n == 100);
+    CHECK_NEAR(p50, 5.0, 0.26);   // bin upper edge
+    CHECK_NEAR(p95, 9.5, 0.26);
+    CHECK(!h.take(p50, p95, n));  // cleared
+    h.add(-5);
+    h.add(1000000);               // 1 s: last bin
+    CHECK(h.take(p50, p95, n) && n == 2 && p50 <= 0.25 && p95 == 100.0);
+    fht::HandShare s;
+    CHECK(s.take().empty());
+    s.add(true, false); s.add(true, true); s.add(false, false); s.add(true, false);
+    CHECK(s.take() == "left 75%, right 25% of 4 packets");
+    CHECK(s.take().empty());
+}
+
 int main() {
+    test_time_hist();
     test_local_ipv4();
     test_conf_file();
     test_pick_pc();

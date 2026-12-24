@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -704,7 +705,26 @@ struct CdspHmxBackbone::Impl {
 CdspHmxBackbone::CdspHmxBackbone() : impl_(std::make_unique<Impl>()) {}
 CdspHmxBackbone::~CdspHmxBackbone() = default;
 
+// NPU A/B test build only (not in any feature branch): make the NPU fail on purpose, to watch the CPU fallback with
+// nobody wearing the headset. FHT_TEST_CDSP_FAIL_LOAD=1: load() fails. FHT_TEST_CDSP_FAIL_RUNS=N: the first N runs fail.
+static bool test_fail_load() {
+    const char* v = std::getenv("FHT_TEST_CDSP_FAIL_LOAD");
+    return v && std::strcmp(v, "1") == 0;
+}
+static bool test_fail_run() {
+    static const long limit = [] {
+        const char* v = std::getenv("FHT_TEST_CDSP_FAIL_RUNS");
+        return v ? std::strtol(v, nullptr, 10) : 0L;
+    }();
+    static std::atomic<long> calls{0};
+    return limit > 0 && ++calls <= limit;
+}
+
 bool CdspHmxBackbone::load(const std::string& files, std::string& error) {
+    if (test_fail_load()) {
+        error = "cdsp_hmx: test failure (FHT_TEST_CDSP_FAIL_LOAD)";
+        return false;
+    }
     impl_->param_path = files + ".ncnn.param";
     impl_->bin_path   = files + ".ncnn.bin";
     if (!parse_ncnn_param(impl_->param_path, impl_->layers, error)) return false;
@@ -719,6 +739,10 @@ bool CdspHmxBackbone::load(const std::string& files, std::string& error) {
 
 bool CdspHmxBackbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error,
                           const bool* active) {
+    if (test_fail_run()) {
+        error = "cdsp_hmx: test failure (FHT_TEST_CDSP_FAIL_RUNS)";
+        return false;
+    }
     if (n <= 0 || h <= 0 || w <= 0) {
         error = "cdsp_hmx: invalid input shape";
         return false;

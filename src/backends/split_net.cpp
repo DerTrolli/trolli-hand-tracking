@@ -1,9 +1,9 @@
 #include "backends/split_net.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <atomic>
 #include <cstring>
 #include <future>
 #include <mutex>
@@ -25,11 +25,19 @@ bool Backbone::precision_of(const std::string& mode, Precision& p) {
     return true;
 }
 
+#ifdef FHT_WITH_NCNN
+namespace {
+constexpr int kCdspMaxConsecutiveFailures = 3;
+}  // namespace
+#endif
+
 struct Backbone::Impl {
     std::unique_ptr<CdspHmxBackbone> cdsp;
-    std::string files;     // what load() got, to reload in ncnn if the NPU keeps failing
-    int threads_req = 1;
-    int cdsp_fails = 0;    // consecutive failed NPU runs
+    std::atomic<bool> cdsp_active{false};
+    std::atomic<int> cdsp_failures{0};
+    std::string cdsp_files;
+    int cdsp_fallback_threads = 1;
+    std::mutex cdsp_fb_m;
 #ifdef FHT_WITH_NCNN
     ncnn::Net net;
     int threads = 1;
@@ -37,6 +45,38 @@ struct Backbone::Impl {
     std::mutex black_m;
     ncnn::Mat black;      // features of an all-black crop of black_h x black_w, once worked out
     int black_h = 0, black_w = 0;
+
+    bool load_ncnn(const std::string& files, Precision precision, int nthreads, std::string& error) {
+        net.clear();
+        {
+            std::lock_guard<std::mutex> lk(black_m);
+            black.release();
+            black_h = black_w = 0;
+        }
+        ncnn::Option& o = net.opt;
+        o.num_threads = 1;  // each crop on one thread; crops run side by side (run())
+        o.lightmode = true;
+        o.use_vulkan_compute = false;
+        bool half = precision != Precision::Fp32;  // int8 too: what isn't int8 runs in fp16 (ncnn's default)
+        o.use_fp16_packed = o.use_fp16_storage = o.use_fp16_arithmetic = half;
+        o.use_bf16_storage = false;
+        o.use_int8_inference = precision == Precision::Int8;
+        if (net.load_param((files + ".ncnn.param").c_str()) != 0 ||
+            net.load_model((files + ".ncnn.bin").c_str()) != 0) {
+            error = files + ".ncnn.param/.bin didn't load";
+            return false;
+        }
+        const std::vector<int>& ins = net.input_indexes();
+        const std::vector<int>& outs = net.output_indexes();
+        if (ins.size() != 1 || outs.size() != 1) {
+            error = files + ".ncnn.param: expected one input and one output";
+            return false;
+        }
+        in = ins[0];
+        out = outs[0];
+        threads = std::max(1, nthreads);
+        return true;
+    }
 #endif
 };
 
@@ -46,48 +86,18 @@ Backbone::~Backbone() = default;
 bool Backbone::load(const std::string& files, Precision precision, int threads, std::string& error) {
     if (precision == Precision::CdspHmx) {
         auto c = std::make_unique<CdspHmxBackbone>();
-        std::string ce;
-        if (c->load(files, ce)) {
-            impl_->cdsp = std::move(c);
-            impl_->files = files;
-            impl_->threads_req = threads;
-            impl_->cdsp_fails = 0;
-            return true;
-        }
-#ifdef FHT_WITH_NCNN
-        // NPU not usable (stock firmware after an update, no setup, DSP busy): carry on in ncnn, not in plain ONNX.
-        std::fprintf(stderr, "fht-trackerd: cdsp_hmx unavailable (%s); using ncnn_fp16\n", ce.c_str());
-        return load(files, Precision::Fp16, threads, error);
-#else
-        error = ce;
-        return false;
-#endif
+        if (!c->load(files, error)) return false;
+        impl_->cdsp = std::move(c);
+        impl_->cdsp_files = files;
+        impl_->cdsp_fallback_threads = std::max(1, threads);
+        impl_->cdsp_failures.store(0, std::memory_order_relaxed);
+        impl_->cdsp_active.store(true, std::memory_order_release);
+        return true;
     }
 #ifdef FHT_WITH_NCNN
+    impl_->cdsp_active.store(false, std::memory_order_release);
     impl_->cdsp.reset();
-    ncnn::Option& o = impl_->net.opt;
-    o.num_threads = 1;  // each crop on one thread; crops run side by side (run())
-    o.lightmode = true;
-    o.use_vulkan_compute = false;
-    bool half = precision != Precision::Fp32;  // int8 too: what isn't int8 runs in fp16 (ncnn's default)
-    o.use_fp16_packed = o.use_fp16_storage = o.use_fp16_arithmetic = half;
-    o.use_bf16_storage = false;
-    o.use_int8_inference = precision == Precision::Int8;
-    if (impl_->net.load_param((files + ".ncnn.param").c_str()) != 0 ||
-        impl_->net.load_model((files + ".ncnn.bin").c_str()) != 0) {
-        error = files + ".ncnn.param/.bin didn't load";
-        return false;
-    }
-    const std::vector<int>& ins = impl_->net.input_indexes();
-    const std::vector<int>& outs = impl_->net.output_indexes();
-    if (ins.size() != 1 || outs.size() != 1) {
-        error = files + ".ncnn.param: expected one input and one output";
-        return false;
-    }
-    impl_->in = ins[0];
-    impl_->out = outs[0];
-    impl_->threads = std::max(1, threads);
-    return true;
+    return impl_->load_ncnn(files, precision, threads, error);
 #else
     (void)files;
     (void)threads;
@@ -97,43 +107,12 @@ bool Backbone::load(const std::string& files, Precision precision, int threads, 
 }
 
 bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error, const bool* active) {
-    if (impl_->cdsp) {
-        // Empty detector slots (active[k] false) are not run: only the active crops plus ONE empty one go to the NPU,
-        // and that one's features stand in for every empty slot (what the ncnn path does with its black-crop cache).
-        // After 3 failed runs in a row the NPU is dropped for good and the backbone reloads in ncnn (fp16 on the same
-        // files), so tracking carries on.
-        auto npu = [&]() -> bool {
-            const size_t px = static_cast<size_t>(h) * w;
-            std::vector<int> sel;
-            int spare = -1;
-            for (int k = 0; k < n; ++k) {
-                if (!active || active[k]) sel.push_back(k);
-                else if (spare < 0) spare = k;
-            }
-            if (spare < 0)
-                return impl_->cdsp->run(crops, n, h, w, features, error);
-            const int m = static_cast<int>(sel.size());
-            std::vector<float> packed(static_cast<size_t>(m + 1) * px);
-            for (int j = 0; j < m; ++j) std::memcpy(&packed[j * px], crops + sel[j] * px, sizeof(float) * px);
-            std::memcpy(&packed[m * px], crops + spare * px, sizeof(float) * px);
-            Tensor part;
-            if (!impl_->cdsp->run(packed.data(), m + 1, h, w, part, error) || part.shape.size() != 4) return false;
-            const size_t per = static_cast<size_t>(part.shape[1]) * part.shape[2] * part.shape[3];
-            features.shape = {n, part.shape[1], part.shape[2], part.shape[3]};
-            features.data.resize(static_cast<size_t>(n) * per);
-            std::vector<bool> done(static_cast<size_t>(n), false);
-            for (int j = 0; j < m; ++j) {
-                std::memcpy(&features.data[sel[j] * per], &part.data[j * per], sizeof(float) * per);
-                done[sel[j]] = true;
-            }
-            for (int k = 0; k < n; ++k)
-                if (!done[k]) std::memcpy(&features.data[k * per], &part.data[m * per], sizeof(float) * per);
-            return true;
-        };
+    if (impl_->cdsp_active.load(std::memory_order_acquire)) {
         const auto t0 = std::chrono::steady_clock::now();
-        const bool npu_ok = npu();
+        const bool npu_ok = impl_->cdsp->run(crops, n, h, w, features, error, active);
         {
-            // One status line every 10 s: NPU runs, mean ms per run, failures (the tracker log has no per-backbone line).
+            // Trolli fork: one status line every 10 s (NPU runs, mean ms per run, failures), so a test can count
+            // failures; the error line alone is printed only when its text changes.
             static std::atomic<long> runs{0}, fails{0}, us{0};
             static std::atomic<long long> last_ms{0};
             ++(npu_ok ? runs : fails);
@@ -148,20 +127,36 @@ bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, st
             }
         }
         if (npu_ok) {
-            impl_->cdsp_fails = 0;
+            impl_->cdsp_failures.store(0, std::memory_order_relaxed);
             return true;
         }
-        if (++impl_->cdsp_fails < 3) return false;
 #ifdef FHT_WITH_NCNN
-        std::fprintf(stderr, "fht-trackerd: cdsp_hmx failed 3 times in a row (%s); switching this backbone to ncnn_fp16\n",
-                     error.c_str());
-        impl_->cdsp.reset();
-        std::string e2;
-        if (!load(impl_->files, Precision::Fp16, impl_->threads_req, e2)) {
-            error = "cdsp_hmx failed and the ncnn fallback did not load: " + e2;
-            return false;
+        bool switched = false;
+        {
+            std::lock_guard<std::mutex> lk(impl_->cdsp_fb_m);
+            if (!impl_->cdsp_active.load(std::memory_order_relaxed)) {
+                switched = true;  // another thread already fell back to CPU
+            } else {
+                const int fails = impl_->cdsp_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (fails >= kCdspMaxConsecutiveFailures) {
+                    std::string fb_err;
+                    if (impl_->load_ncnn(impl_->cdsp_files, Precision::Fp16, impl_->cdsp_fallback_threads, fb_err)) {
+                        std::fprintf(stderr,
+                                     "fht-trackerd: cdsp_hmx: %d consecutive failures (%s); falling back to CPU ncnn_fp16\n",
+                                     fails, error.c_str());
+                        impl_->cdsp_active.store(false, std::memory_order_release);
+                        switched = true;
+                    } else {
+                        std::fprintf(stderr,
+                                     "fht-trackerd: cdsp_hmx: %d consecutive failures (%s); CPU ncnn_fp16 fallback failed (%s)\n",
+                                     fails, error.c_str(), fb_err.c_str());
+                    }
+                }
+            }
         }
+        if (!switched) return false;
         error.clear();
+        // Fall through to run this frame on CPU ncnn_fp16.
 #else
         return false;
 #endif
@@ -225,7 +220,12 @@ bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, st
         }
     return true;
 #else
-    (void)crops; (void)n; (void)h; (void)w; (void)features; (void)active;
+    (void)crops;
+    (void)n;
+    (void)h;
+    (void)w;
+    (void)features;
+    (void)active;
     error = "no ncnn";
     return false;
 #endif

@@ -64,3 +64,6 @@ third_party/umetrack/*.onnx
 third_party/umetrack/*.json
 dev/gpu_bench/out/
 /tests/data/finder/
+
+# Local build output must never be committed (a stray build2/ got into PR 12 on Dec 21)
+build*/

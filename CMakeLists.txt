@@ -22,6 +22,7 @@ add_library(fht_core STATIC
   src/common/udp.cpp
   src/gestures/gestures.cpp
   src/output/hand_processor.cpp
+  src/output/hand_reconstructor.cpp
   src/output/packet.cpp
   src/output/steamvr_skeleton.cpp
 )
@@ -31,6 +32,7 @@ target_include_directories(fht_core PUBLIC include src)
 add_library(fht_daemon_core STATIC src/daemon/frame_sets.cpp src/daemon/media_graph.cpp src/daemon/head_feed.cpp
   src/backends/backend_choice.cpp
   src/backends/mediapipe/hand_fusion.cpp
+  src/backends/umetrack/hand_motion_filter.cpp
   src/backends/umetrack/ume_geometry.cpp)
 target_link_libraries(fht_daemon_core PUBLIC fht_core)
 set_target_properties(fht_core PROPERTIES CXX_VISIBILITY_PRESET hidden)
@@ -247,7 +249,7 @@ if(UNIX AND NOT APPLE)
   endif()
   target_compile_options(fht-trackerd PRIVATE -Wall -Wextra)
 
-  # ---- Model backends: mediapipe, umetrack (need ONNX Runtime; the installer downloads it)
+  # ---- Model backend: umetrack, with MediaPipe as its hand finder (needs ONNX Runtime; the installer downloads it)
   set(FHT_ONNXRUNTIME_DIR "$ENV{HOME}/.local/share/frame-hand-tracking/onnxruntime" CACHE PATH
       "ONNX Runtime folder (include/ + lib/) for the model backends")
   find_path(ORT_INCLUDE onnxruntime_c_api.h PATHS "${FHT_ONNXRUNTIME_DIR}/include" NO_DEFAULT_PATH)
@@ -257,12 +259,14 @@ if(UNIX AND NOT APPLE)
     add_library(fht_models STATIC
       src/backends/ort_session.cpp
       src/backends/split_net.cpp
+      src/backends/cdsp_hmx_backbone.cpp
       src/backends/ncnn_net.cpp
       src/backends/mediapipe/mp_hands.cpp
       src/backends/mediapipe/meta_det.cpp
       src/backends/mediapipe/mediapipe_backend.cpp
       src/backends/umetrack/microgestures.cpp
-      src/backends/umetrack/umetrack_backend.cpp)
+      src/backends/umetrack/umetrack_backend.cpp
+      src/backends/finder/trolli_finder.cpp)
     target_include_directories(fht_models PUBLIC "${ORT_INCLUDE}")
     target_link_libraries(fht_models PUBLIC fht_core fht_daemon_core "${ORT_LIB}")
     target_compile_options(fht_models PRIVATE -Wall -Wextra)
@@ -280,6 +284,10 @@ if(UNIX AND NOT APPLE)
     target_compile_definitions(fht-trackerd PRIVATE FHT_WITH_ORT)
     set_target_properties(fht-trackerd PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
     set_source_files_properties(src/backends/backend_factory.cpp PROPERTIES COMPILE_DEFINITIONS FHT_WITH_ORT)
+    # Steam Frame CDSP HMX accuracy & latency benchmark (compares cdsp_hmx vs ncnn_fp16/int8)
+    add_executable(fht_hmx_bench tools/fht_hmx_bench.cpp)
+    target_link_libraries(fht_hmx_bench PRIVATE fht_models)
+    set_target_properties(fht_hmx_bench PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
     # Model tests: MediaPipe's models in ncnn give what they give in ONNX Runtime (the release workflow runs it).
     add_executable(fht_model_tests tests/test_models.cpp)
     target_link_libraries(fht_model_tests PRIVATE fht_models)
@@ -288,12 +296,19 @@ if(UNIX AND NOT APPLE)
       target_compile_definitions(fht_model_tests PRIVATE FHT_WITH_NCNN)
     endif()
     set_target_properties(fht_model_tests PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}")
+    # Trolli hand finder (patch 0007): timing/check tool for the Frame, and the model test against Python's numbers.
+    add_executable(fht_finder_bench tools/fht_finder_bench.cpp)
+    target_link_libraries(fht_finder_bench PRIVATE fht_models)
+    set_target_properties(fht_finder_bench PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
+    add_executable(fht_findcheck tools/fht_findcheck.cpp)
+    target_link_libraries(fht_findcheck PRIVATE fht_models)
+    set_target_properties(fht_findcheck PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
+    add_executable(fht_finder_model_tests tests/test_finder_model.cpp)
+    target_link_libraries(fht_finder_model_tests PRIVATE fht_models)
+    target_compile_definitions(fht_finder_model_tests PRIVATE FHT_FINDER_DATA="${CMAKE_SOURCE_DIR}/tests/data/finder")
+    set_target_properties(fht_finder_model_tests PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}")
     # Developer tools (private repo only; the public UmeFrame repo leaves them out)
-    if(EXISTS "${CMAKE_SOURCE_DIR}/tools/fht_backend_offline.cpp")
-      add_executable(fht_backend_offline tools/fht_backend_offline.cpp src/backends/backend_factory.cpp)
-      target_link_libraries(fht_backend_offline PRIVATE fht_models)
-      target_compile_definitions(fht_backend_offline PRIVATE FHT_WITH_ORT)
-      set_target_properties(fht_backend_offline PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tools/fht_umetrack_bench.cpp")
       add_executable(fht_umetrack_bench tools/fht_umetrack_bench.cpp)
       add_executable(fht_umetrack_check tools/fht_umetrack_check.cpp)
       target_link_libraries(fht_umetrack_check PRIVATE fht_daemon_core fht_core)
@@ -319,6 +334,11 @@ if(FHT_BUILD_TESTS)
   target_link_libraries(fht_tests PRIVATE fht_core fht_daemon_core)
   target_compile_definitions(fht_tests PRIVATE FHT_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
   add_test(NAME fht_tests COMMAND fht_tests)
+  # Trolli hand finder (patch 0007): picture squeeze, decode and the time window, without ONNX Runtime.
+  add_executable(fht_finder_tests tests/test_finder.cpp)
+  target_include_directories(fht_finder_tests PRIVATE src)
+  target_compile_definitions(fht_finder_tests PRIVATE FHT_FINDER_DATA="${CMAKE_SOURCE_DIR}/tests/data/finder")
+  add_test(NAME fht_finder_tests COMMAND fht_finder_tests)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(NAME conf_merge COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_conf_merge.py)

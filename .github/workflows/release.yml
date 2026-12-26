@@ -9,6 +9,7 @@ name: Release
 on:
   push:
     tags: ['v*']
+    branches: [trolli/integrated]   # our integrated build (tools/sync): the Frame bundle as a build artifact, never published
   workflow_dispatch:
 
 permissions:

@@ -19,11 +19,11 @@ struct HandPacket {
     uint8_t side = 0;   // 0 left, 1 right
     uint8_t valid = 0;  // 0: hand not tracked (hide it)
     uint8_t held = 0;   // 1: the driver is holding a lost hand's last pose (lost_hand_hold_ms); fht_handview dims it
-    uint8_t pad = 0;
+    uint8_t flags = 0;  // bit 0: a guide hand (an app's pose guide, not a tracked hand), bit 1: guide in place (patch 0006). Byte 11; byte 10 is `held` since upstream added it
     int64_t steady_ns = 0;  // sender's steady clock
     // All positions in meters, in the driver's tracking space (SteamVR's raw tracking space: identity
     // world-from-driver), at the moment shown to SteamVR.
-    float joints[kJoints][3] = {};  // the tracker's joints after the driver's smoothing and interpolation
+    float joints[kJoints][3] = {};  // the joints the driver shows (rebuilt for display time when upsampled)
     float bones[kBones][3] = {};    // each SteamVR bone's position: device pose x the chained skeleton
     float device[7] = {};           // the device pose SteamVR gets (x y z, qw qx qy qz)
     // Which way each bone is turned (the glove meshes follow this, the dots can't show it): each SteamVR bone's

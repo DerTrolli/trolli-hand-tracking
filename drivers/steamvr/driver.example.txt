@@ -46,8 +46,6 @@ stale_ms = 200
 head_pose_port = 27871
 # Attach hands to where the head was when the cameras saw them (only used if the hands don't arrive in room space)
 head_pose_at_capture = 1
-# The Frame places the hands in the room itself (the PC shares its tracking space). false = attach them here.
-use_room_space_hands = true
 # PC only: the Frame's camera-to-packet time, which the PC can't measure itself ("latency:" in the tracker's log).
 assumed_frame_latency_ms = 40
 
@@ -110,70 +108,13 @@ stream_start_ms = 5000
 # are Steam Link's copies, which freeze when you put the controller down and look "held" forever.
 pc_detect_controllers = false
 
-# --- Smoothing (in room space, so head turns don't drag the hands) -------------------------------------------------
-# Meta's hand pose filter (the Quest's PoweredOneEuroFilterV3 and its presets): smoothed heavily when still and
-# hardly at all when moving fast. 0 = off.
-smooth = 1
-# vr (default, "HandsVR30hzUpsamplingV204"), mr (passthrough preset), fmm (fast-motion preset)
-meta_filter_preset = vr
-# Override one filter: min_cutoff_hz, d_cutoff_hz, beta, power, gain, speed_offset, jitter_ratio (Meta's order).
-# meta_root_pos = 0.6, 5, 7.5, 3.5, 1, 0.88, 3
-# meta_root_rot = 0.25, 6, 0.5, 2, 0.95, 0.5, 3
-# meta_joint_rot = 0.25, 6, 0.5, 2, 0.95, 0.45, 3
-# Cap on the hand speed SteamVR is given to carry the hand on with (m/s; default from the preset, 3.5 for vr)
-# max_hand_speed_mps = 3.5
-# The laser: meta_pointer = Meta's own system-pointer filter (ShellPointersUpsamplingV80); classic = the one-euro
-# below (lower min cutoff = steadier when still, higher beta = less lag when moving fast).
-aim_filter = meta_pointer
-aim_min_cutoff_hz = 1.0
-aim_beta = 1.5
-# Keep the last visible pose fixed in the room while tracking is lost. Buttons release immediately.
-# 0 disables the hold. Set to 2000 for two seconds. Range 0 to 3000 ms, applies live.
-lost_hand_hold_ms = 0
-
 # --- Motion -----------------------------------------------------------------------------------------------------------
-# The hand is shown a fixed time behind the cameras, blended between the two camera frames around that moment, so it
-# moves evenly on a 90-120 Hz display. interp_delay_ms: 0 = auto, or a fixed lag (lower = snappier, but late frames
-# then make it carry on along the last step for up to interp_extrapolate_ms).
-interp_delay_ms = 0
-interp_extrapolate_ms = 20
-# interp_velocity: SteamVR is given this share of the hand's velocity and carries it on to each displayed frame
-# (auto: all of it on the Frame, half on a PC, where Steam Link carries it much further and full velocity overshot
-# stops; or a number, 0-1).
-# interp_predict_ms: carry it this much further ahead (less lag, but overshoots when you stop; try 10-30). Ignored
-# while the tracker's look-ahead is in use (the two together jitter).
-interp_velocity = auto
-# Tuning it (read live): interp_angular_velocity = the turn rate's share (turning is what swings the fingertips most);
-# interp_velocity_window_ms = how much motion the velocity is measured over (5-200; longer is calmer but slower to
-# follow a sudden stop). auto: on the Frame turning on and 30 ms; on a PC, where SteamVR carries the hand much further
-# ahead over Steam Link and short-window velocity made it vibrate, turning off and an adaptive window: 200 ms (calm)
-# while the hand is still or moving steadily, 30 ms (quick) when it starts, stops or changes direction.
-# adaptive: the adaptive window on the Frame too. A number fixes the window (1.1 used 200 on a PC; 1.0 used 30
-# with interp_angular_velocity = 1).
-interp_angular_velocity = auto
-interp_velocity_window_ms = auto
-# Adaptive window (PC auto, or adaptive): how much the 30 ms and 200 ms velocities may differ (m/s) before it goes
-# quick. Below calm: the 200 ms one; from react on: the 30 ms one; blended in between. Vibrating when still: raise
-# calm. Trailing behind when you move: lower react.
-interp_velocity_adapt_calm_mps = 0.05
-interp_velocity_adapt_react_mps = 0.40
-# Braking: once the hand slows below 85% of its recent speed, the velocity given to SteamVR is cut faster than the
-# hand slows (by its speed share to this power), so SteamVR's carry-on doesn't run it past where it stopped. 0 = off,
-# higher = harder braking. auto: off on the Frame (its carry-on is short), 2 on a PC (Steam Link carries much further).
-# Still overshooting: raise it, or lower interp_velocity (0.5 = half the carry-on).
-interp_velocity_brake = auto
-interp_predict_ms = 0
-# With the tracker's look-ahead (umetrack_emm = 1 in handtracking.conf: Meta's motion model predicts the next camera
-# frame), blend towards that prediction instead of waiting for the real frame: about one camera interval (~30 ms)
-# less delay. 0 = ignore look-aheads. The driver log's "interpolation:" line says how often it's used.
-interp_lookahead = 1
-# How much of the look-ahead to use by hand speed: none below interp_lookahead_still_mps (a still hand has no lag to
-# hide, only the prediction's wobble), all of it from interp_lookahead_full_mps (m/s).
-interp_lookahead_still_mps = 0.05
-interp_lookahead_full_mps = 0.20
-# When the real camera frame replaces the prediction, ease the difference out over this long instead of jumping
-# (ms; 0 = jump).
-interp_lookahead_ease_ms = 30
+# Scale predicted motion independently on each machine. At 0% hands still update at display rate.
+prediction_strength_pct = 50
+
+# Keep the last visible pose fixed in the room while tracking is lost. Buttons release immediately.
+# 0 disables the hold. Range 0 to 3000 ms, applies live.
+lost_hand_hold_ms = 0
 
 # --- Where games put the hand -----------------------------------------------------------------------------------
 # The hand's device pose. auto = where an Index controller held in your hand would be (games built for Index
@@ -188,7 +129,9 @@ device_pose = auto
 # ray, as in the dashboard; hand = the device pose (an Index controller's: its laser points down the handle, ~90 degrees
 # to the hand in games without hand support). device_pose = index puts it on the hand regardless.
 game_laser = pointer
-# Nudge the Index-style pose, in the controller's frame: mm (right, up, back) and degrees (about those three axes).
+# Nudge the Index-style pose, in the controller's frame as for the right hand (the left is mirrored): mm (right, up,
+# back) and degrees (about those three axes). Skeleton-driven hands don't move with it, only games that place their
+# hand from the controller's pose.
 index_pose_offset = 0 0 0
 index_pose_turn = 0 0 0
 # Nudge the grip pose OpenXR games hold things and draw controllers at (/pose/grip; from the palm), in the grip's own
@@ -264,6 +207,10 @@ hand_model_fade_ms = 150
 # With lost_hand_hold_ms on, a held hand dims to this opacity by the end of the hold (0-1; 1 = no dimming), then fades
 # out. Only the hand drawn here: games draw their own hands, and those stay as they are while held.
 hand_model_hold_opacity = 0.35
+# 1 = while your hands touch or overlap (folded, palm to palm, fingers interlocked), both are drawn into one picture
+# so they hide each other as real hands do; SteamVR can't sort two separate hand pictures by depth, so the nearer one
+# covers the other whole. 0 = always one picture per hand. Applies live.
+hand_model_merge = 1
 # How the hand follows yours. auto: hands rigged to Valve's hand skeleton (glove, The Lab's) follow the skeleton games
 # get, as games draw them (the mesh keeps its proportions; set the skeleton fit below to match the PC's driver.txt);
 # other hands are fitted to the tracked joints (stretched to your bones). skeleton | joints: one way for all.
@@ -277,6 +224,17 @@ hand_model_finger_width = 100
 # The ghost look: how visible its body is, and how bright it gets towards the outline (0-1 each; applies live).
 hand_ghost_body = 0.10
 hand_ghost_edge = 0.85
+# Guide hands: an app that shows where to hold your hand (a packet to fht_handview flagged as a guide) gets this look
+# whatever hand_model is: the ghost, fitted to the joints, in a color per side (RRGGBB), how visible its body is and how
+# bright its outline (0-1 each). Your own hands are not affected. Guide hands follow hand_model_when like your own
+# (with auto, hidden while a game runs). Applies live.
+hand_guide_color_left = 408CE6
+hand_guide_color_right = FF9933
+# When the app says your hand is in place (packet flag 2), the outline and the ring and dot turn this color; the body
+# keeps its side's color. Default: Trolli Tools GREEN.
+hand_guide_color_ok = 3EA868
+hand_guide_body = 0.26
+hand_guide_edge = 0.95
 
 # --- Debug ------------------------------------------------------------------------------------------------------------
 # Debug skeleton view (the Frame): fht_handview also draws each hand's tracked joints and its SteamVR skeleton, over
@@ -286,3 +244,35 @@ debug_skeleton = 0
 # --- Steam Link -----------------------------------------------------------------------------------------------------
 # Steam Link makes one PC device per hand from whatever holds that hand's role when the stream starts, and can't
 # forward our hands. So a controller reaches the PC only if it's on and in hand when you start streaming.
+
+# --- Gaze select (off by default; the Trolli Tools mode menu switches it on for a test) --------------------------------
+# Which hand's pinch aims with the eyes: off / right / left / both.
+gaze_aim = off
+# The beam starts this far (m) in front of the eyes, so it can't hit the headset itself.
+gaze_aim_start_m = 0.5
+# Hide the laser beam over this fraction of its length while gaze aims.
+gaze_hide_beam_frac = 0.9
+# Drag a pinch: how far the hand moves the target per hand movement, and the dead zone (degrees) before it starts.
+gaze_drag_gain = 1.0
+gaze_drag_deadzone_deg = 2.0
+
+# --- Touch: tap, scroll and drag SteamVR panels with a finger (off by default) ----------------------------------------
+touch = off
+# 1 = hide the laser while the finger touches; 0 = keep it.
+touch_hide_laser = 1
+# 1 = log what the touch logic sees without acting (for tuning).
+touch_observe = 0
+# Distances in metres from the panel: hover zone, press zone depth, zone exit (press + 2 cm).
+touch_hover_m = 0.15
+touch_press_m = 0.065
+touch_release_m = 0.085
+# In-plane travel that turns a press into a scroll, and the time a still finger holds before a drag starts.
+touch_slop_m = 0.03
+touch_hold_s = 0.6
+# drag or stick; natural = 1 moves the content with the finger. Gain = stick per m/s of finger speed.
+touch_scroll_mode = drag
+touch_scroll_natural = 1
+touch_scroll_gain = 6.0
+# The tracked tip sits this far in front of the real fingertip; the touch point moves this far toward the pad.
+touch_tip_back_m = 0.008
+touch_tip_pad_m = 0.007

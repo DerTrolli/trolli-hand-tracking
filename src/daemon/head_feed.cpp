@@ -128,6 +128,13 @@ bool HeadFeed::at(int64_t t, Pose& out) const {
     return hist_.at(t, out);
 }
 
+uint16_t HeadFeed::pc_version(int64_t max_age_ns) const {
+    int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t at = pc_version_at_.load();
+    return at != 0 && now - at < max_age_ns ? pc_version_.load() : 0;
+}
+
 uint32_t HeadFeed::pc_address(int64_t max_age_ns) const {
     int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                       std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -214,7 +221,13 @@ void HeadFeed::loop() {
         if (n == static_cast<int>(sizeof(wire::Hello))) {
             wire::Hello hi{};
             std::memcpy(&hi, buf, sizeof(hi));
-            if (hi.magic == wire::kHelloMagic && remote) heard_pc();
+            if (hi.magic == wire::kHelloMagic && remote) {
+                heard_pc();
+                if (pc_addr_.load() == from) {  // only the PC we stream to
+                    pc_version_ = hi.version;
+                    pc_version_at_ = pc_at_.load();
+                }
+            }
             continue;
         }
         if (n != static_cast<int>(sizeof(wire::HeadPose)) && n != static_cast<int>(wire::kHeadPoseV1Size)) continue;

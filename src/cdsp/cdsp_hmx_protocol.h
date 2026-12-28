@@ -48,8 +48,17 @@ extern "C" {
 #define CDSP_HMX_PROTO_VER     1u
 
 enum CdspHmxCmd {
-    CDSP_HMX_CMD_PING = 1,      // Power on HMX (979.2 MHz) and return version/status
+    CDSP_HMX_CMD_PING = 1,      // Power on HMX (979.2 MHz) and return version/status + AXIM clock state
     CDSP_HMX_CMD_RUN_MODEL = 2, // Run model in slot `model_slot` for `n_crops` crops
+};
+
+// Q6 AXI-master clock boost mode passed in CdspHmxCtrl::reserved[1] on RUN_MODEL.
+// Stock Valve firmware leaves Q6 AXI master on 19.2 MHz XO (~1.21 GB/s DDR);
+// raising Core2 PLL + AXIM RCG to 750 MHz unlocks ~11 GB/s DDR throughput.
+enum CdspHmxAximMode {
+    CDSP_AXIM_PER_CALL   = 0,   // Raise to 750 MHz for run_model(), restore stock clock on exit (default)
+    CDSP_AXIM_STOCK      = 1,   // Keep stock AXI clock (19.2 MHz XO); restores if previously persistent
+    CDSP_AXIM_PERSISTENT = 2,   // Raise once to 750 MHz and keep active across calls (for benchmarking)
 };
 
 enum CdspHmxOpType {

@@ -153,7 +153,7 @@ public:
         ctrl->out_ddr_va = req.out_ddr_va;
         ctrl->status     = 0xffffffffu;
         ctrl->elapsed_us = 0;
-        ctrl->reserved[0] = req.reserved[0];
+        for (int i = 0; i < 5; ++i) ctrl->reserved[i] = req.reserved[i];
         __asm__ volatile("dsb sy" ::: "memory");
         ctrl->magic = CDSP_HMX_REQ_MAGIC;
         __asm__ volatile("dsb sy" ::: "memory");
@@ -303,8 +303,9 @@ private:
             close_locked();
             return false;
         }
-        std::fprintf(stderr, "fht-trackerd: cdsp_hmx: connected (proto=%u, CBCR=0x%08x, PLL=0x%08x, init=%u us)\n",
-                     resp.proto_ver, resp.hmx_cbcr, resp.pll_mode, resp.elapsed_us);
+        std::fprintf(stderr,
+                     "fht-trackerd: cdsp_hmx: connected (proto=%u, CBCR=0x%08x, PLL=0x%08x, AXIM_CFG=0x%08x, CORE2_PLL=0x%08x, init=%u us)\n",
+                     resp.proto_ver, resp.hmx_cbcr, resp.pll_mode, resp.reserved[0], resp.reserved[1], resp.elapsed_us);
         return true;
     }
 
@@ -806,6 +807,13 @@ bool CdspHmxBackbone::run(const float* crops, int n, int h, int w, Tensor& featu
         }
         dcache_clean_arm64(in_ddr, in_bytes);
 
+        static const uint32_t axim_mode = []() -> uint32_t {
+            const char* env = std::getenv("FHT_HMX_AXIM");
+            if (!env || !*env) return CDSP_AXIM_PER_CALL;
+            if (std::strcmp(env, "0") == 0 || std::strcmp(env, "stock") == 0) return CDSP_AXIM_STOCK;
+            if (std::strcmp(env, "2") == 0 || std::strcmp(env, "persistent") == 0) return CDSP_AXIM_PERSISTENT;
+            return CDSP_AXIM_PER_CALL;
+        }();
         CdspHmxCtrl req{}, resp{};
         req.cmd         = CDSP_HMX_CMD_RUN_MODEL;
         req.model_slot  = impl_->model_slot;
@@ -813,10 +821,11 @@ bool CdspHmxBackbone::run(const float* crops, int n, int h, int w, Tensor& featu
         req.in_ddr_va   = CDSP_DDR_BASE + CDSP_IO_OFF;
         req.out_ddr_va  = CDSP_DDR_BASE + CDSP_IO_OFF + static_cast<uint32_t>(in_aligned);
         req.reserved[0] = impl_->uploaded_gen;
+        req.reserved[1] = axim_mode;
         if (!dev.call_locked(req, resp, error)) return false;
         static const bool prof_en = (std::getenv("FHT_HMX_PROFILE") != nullptr);
         if (prof_en) {
-            std::fprintf(stderr, "  [prof slot=%u n=%zu] cdsp=%u us (pf_wait=%u pack=%u hmx_store=%u op01=%u out_wr=%u)\n",
+            std::fprintf(stderr, "  [prof slot=%u n=%zu] cdsp=%u us (wt_load=%u pack=%u hmx_store=%u op01=%u out_wr=%u)\n",
                          impl_->model_slot, m, resp.elapsed_us,
                          resp.reserved[0], resp.reserved[1], resp.reserved[2], resp.reserved[3], resp.reserved[4]);
         }
